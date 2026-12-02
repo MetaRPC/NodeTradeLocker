@@ -9,7 +9,16 @@ One method per API call. Requests and replies are plain objects. The last argume
 | `timeoutMs` | time limit of this call |
 
 ```ts
-new TradeLockerAccount({ apiKey, grpcServer, id, callTimeoutMs, streamSilenceMs, channelOptions })
+import { TradeLockerAccount } from '@metarpc/nodetradelocker';
+
+const account = new TradeLockerAccount({
+  apiKey: 'your_mrpc_api_key',
+  grpcServer: 'tl.mrpc.pro:443',
+  id: '0f8fad5b-d9cb-469f-a165-70867728950e', // your own GUID, to use the same connection on every run
+  callTimeoutMs: 30_000,
+  streamSilenceMs: 45_000,
+  channelOptions: {},
+});
 ```
 
 All options can be left out. `grpcServer` is `tl.mrpc.pro:443` by default.

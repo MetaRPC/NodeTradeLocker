@@ -37,13 +37,25 @@ export interface ResolveOptions extends WaitOptions {
 export interface MarketResult {
     /** The last known state. COMPLETED means "processing finished", not "fully filled". */
     command: Command;
-    /** The position the order opened or changed. Its `quantity` is the size of the WHOLE position. Undefined: no position was found. */
+    /**
+     * The position the order opened or changed. Only a position id in the command proves that: without one it is undefined, and the positions that
+     * appeared or changed are in `candidates`. Its `quantity` is the size of the WHOLE position.
+     */
     position?: Position;
     /** `new`: the order opened the position. `existing`: it was there before and the order changed it (a netting account). */
     kind?: 'new' | 'existing';
-    /** The units this order added to the position. Undefined: cannot tell. Close only these units. */
+    /** The units this order added to the position, never more than ordered. Undefined: cannot tell. Close only these units. */
     filled?: string;
-    /** Set when the result or the positions could not be read after the trade. Then a position may be open. */
+    /** Positions of the symbol that appeared or changed while the order ran, when the command names none. They can belong to other trades. */
+    candidates: Position[];
+    /** Positions of the symbol that were there before and are now gone, smaller or turned round. Then `note` says so. */
+    olderChanged: {
+        before: Position;
+        after?: Position;
+    }[];
+    /** A sentence for a person, when something cannot be told. */
+    note?: string;
+    /** Set when the positions could not be read after the trade. Then a position may be open. */
     positionsError?: unknown;
 }
 /** A time: milliseconds since 1970 as string or bigint, or a Date. */
@@ -97,9 +109,10 @@ export declare class TradeLockerService {
     private ref;
     private poll;
     /**
-     * Buys or sells at market, waits for the result and looks for the position: by the position id of the command, else by comparing the positions
-     * before and after. No position found means: nothing was filled, or it is not visible yet. On a netting account the order can change an older
-     * position: then `kind` is `existing` and `filled` says how many units this order added. Sent exactly once.
+     * Buys or sells at market, waits for the result and looks for the position. Only the position id of the command makes a position this order's:
+     * another trade can open a position of the same size at the same time. Without that id `position` and `filled` are undefined and `candidates` lists
+     * what appeared or changed. On a netting account the order can change an older position: then `kind` is `existing`, and `olderChanged` lists older
+     * positions that are gone or smaller. Sent exactly once.
      * When the answer is lost it asks what happened; only when that stays unknown it throws TradeOutcomeUnknownError. Stopping it (signal,
      * `close()`) after the order was sent throws TradeOutcomeUnknownError too, with the last known command in `command`.
      */

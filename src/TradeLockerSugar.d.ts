@@ -52,7 +52,7 @@ export declare class TradeLockerSugar {
      * position. It stops sending after an unknown outcome (a lost answer or the state EXECUTION_UNKNOWN); the rest is reported with
      * `attempted: false`. Look at `command.state` and `error` of every result: an error does not throw.
      * Only when you stop it (signal, `close()` of the account) it throws, with the results so far in `results` of the error: TradeOutcomeUnknownError
-     * when a close was sent, else an ApiException.
+     * when a close was sent (it names the newest close without a final answer), else an ApiException.
      */
     closeAll(symbol?: string, options?: CallOptions): Promise<CloseResult[]>;
     private market;

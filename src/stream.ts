@@ -30,6 +30,8 @@ const RESUBSCRIBE: readonly string[] = ['RATE_LIMITED', 'AUTHORITY_BUSY', 'ACCOU
 export interface StreamSource {
   name: StreamName;
   open(): grpc.ClientReadableStream<any>;
+  /** The service ended the stream with this error. */
+  failed(e: ApiException): void;
   /** Throws when the connection is no longer the one the stream was started on. */
   check(): void;
   /** Waits while a Connect to another account runs on the id of this stream. */
@@ -156,6 +158,7 @@ export class EventStream implements AsyncIterableIterator<StreamEvent> {
         if (!silent && (!(e instanceof Error) || typeof (e as any).code !== 'number')) throw e;
         cause = silent ? new ApiException('STREAM_SILENT', `STREAM_SILENT: no event for ${silenceMs} ms; subscribing again.`, grpc.status.DEADLINE_EXCEEDED, e)
           : ApiException.from(e);
+        if (!silent) this.#source.failed(cause);
         if (!silent && !resubscribes(cause)) { cause.connectionId = this.#source.connectionId; throw cause; }
       } finally {
         call.cancel();

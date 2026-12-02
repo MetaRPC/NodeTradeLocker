@@ -1,5 +1,10 @@
 import * as grpc from '@grpc/grpc-js';
 import type { Command, OrderType } from './messages';
+/**
+ * A `Command` as a plain object with its connection id, for another process or a file. Printing, JSON and spreading a command leave the connection
+ * id out. `waitForResult` and `resolveOutcome` take the plain object.
+ */
+export declare function commandToPlain(command: Command): Command;
 /** A connection id shortened for messages. */
 export declare const masked: (id: string | undefined) => string;
 /** The service refused the call, or the call failed. Printing it never shows a connection id in full. */
@@ -50,7 +55,7 @@ export interface CloseResult {
     positionId: string;
     /** The id of the close. Use it with `getCommand('PositionClose', clientRequestId)`. */
     clientRequestId: string;
-    /** The connection the close belongs to. */
+    /** The connection the close belongs to. Not shown when the result is printed. */
     connectionId: string;
     /** False: nothing was sent for this position. */
     attempted: boolean;

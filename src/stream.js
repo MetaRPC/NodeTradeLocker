@@ -175,6 +175,8 @@ class EventStream {
                     throw e;
                 cause = silent ? new errors_1.ApiException('STREAM_SILENT', `STREAM_SILENT: no event for ${silenceMs} ms; subscribing again.`, grpc.status.DEADLINE_EXCEEDED, e)
                     : errors_1.ApiException.from(e);
+                if (!silent)
+                    this.#source.failed(cause);
                 if (!silent && !resubscribes(cause)) {
                     cause.connectionId = this.#source.connectionId;
                     throw cause;

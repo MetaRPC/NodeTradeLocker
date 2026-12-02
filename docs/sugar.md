@@ -1,6 +1,9 @@
 # TradeLockerSugar
 
 ```ts
+import { TradeLockerAccount, TradeLockerSugar } from '@metarpc/nodetradelocker';
+
+const account = new TradeLockerAccount({ apiKey: process.env.MRPC_API_KEY });
 const sugar = new TradeLockerSugar(account); // or a TradeLockerService
 ```
 

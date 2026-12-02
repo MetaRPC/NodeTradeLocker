@@ -2,6 +2,15 @@
 
 Streams are async iterators.
 
+The code on this page uses:
+
+```ts
+import { TradeLockerAccount, TradeLockerService } from '@metarpc/nodetradelocker';
+
+const account = new TradeLockerAccount({ apiKey: process.env.MRPC_API_KEY });
+const service = new TradeLockerService(account);
+```
+
 ```ts
 const symbol = await service.symbol('EURUSD');
 for await (const event of account.onQuotes([symbol.id])) {
@@ -49,7 +58,8 @@ The SDK subscribes again when
 It waits 0.5 to 10 seconds. The wait grows until an event arrives. `sequence` then starts again. `onReconnect` tells you; it runs on the event loop and its errors are ignored:
 
 ```ts
-account.onQuotes([symbol.id], {
+const { id } = await service.symbol('EURUSD');
+account.onQuotes([id], {
   onReconnect: ({ stream, attempt, waitMs, cause }) => console.log(stream, 'lost', cause.code, 'try', attempt, 'in', waitMs, 'ms'),
 });
 ```

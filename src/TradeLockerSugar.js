@@ -44,6 +44,9 @@ const sleep_1 = require("./sleep");
 const TradeLockerAccount_1 = require("./TradeLockerAccount");
 const TradeLockerService_1 = require("./TradeLockerService");
 const messages_1 = require("./messages");
+/** A close without a final answer: its answer was lost, or its state can still change. */
+const isOpen = (r) => r.error instanceof errors_1.TradeOutcomeUnknownError || (r.command !== undefined
+    && r.command.state !== messages_1.CommandState.COMPLETED && r.command.state !== messages_1.CommandState.REJECTED && r.command.state !== messages_1.CommandState.EXPIRED_BEFORE_DISPATCH);
 const CALL = ['signal', 'connectionId', 'timeoutMs'];
 const TRADE = [...CALL, 'clientRequestId'];
 const PENDING = [...TRADE, 'stopLoss', 'takeProfit'];
@@ -134,14 +137,14 @@ class TradeLockerSugar {
      * position. It stops sending after an unknown outcome (a lost answer or the state EXECUTION_UNKNOWN); the rest is reported with
      * `attempted: false`. Look at `command.state` and `error` of every result: an error does not throw.
      * Only when you stop it (signal, `close()` of the account) it throws, with the results so far in `results` of the error: TradeOutcomeUnknownError
-     * when a close was sent, else an ApiException.
+     * when a close was sent (it names the newest close without a final answer), else an ApiException.
      */
     async closeAll(symbol, options = {}) {
         (0, codec_1.onlyKeys)(options, CALL, 'options');
         const pinned = this.service.pin(options);
         const { connectionId, signal } = pinned;
         const positions = await this.service.positions(symbol, pinned);
-        const results = positions.map((p) => ({ positionId: p.id, clientRequestId: (0, TradeLockerAccount_1.newRequestId)(), connectionId, attempted: false }));
+        const results = positions.map((p) => (0, errors_1.hide)({ positionId: p.id, clientRequestId: (0, TradeLockerAccount_1.newRequestId)(), connectionId, attempted: false }, 'connectionId', connectionId));
         let stop;
         for (const [i, result] of results.entries()) {
             if (signal?.aborted) {
@@ -169,7 +172,9 @@ class TradeLockerSugar {
         if (signal?.aborted)
             stop ??= (0, sleep_1.cancelled)();
         if (stop) {
-            const last = results.filter((r) => r.attempted).pop();
+            // The error names the close whose outcome is open: the newest one without a final answer. It need not be the last one that was sent.
+            const sent = results.filter((r) => r.attempted);
+            const last = sent.filter(isOpen).pop() ?? sent.pop();
             const e = last ? (last.error instanceof errors_1.TradeOutcomeUnknownError ? last.error : new errors_1.TradeOutcomeUnknownError('PositionClose', last.clientRequestId, connectionId, stop)) : stop;
             e.command ??= last?.command;
             e.results = results;

@@ -14,9 +14,9 @@ import { TradeLockerAccount, TradeLockerService } from '@metarpc/nodetradelocker
 
 const account = new TradeLockerAccount({ apiKey: process.env.MRPC_API_KEY });
 try {
-  await account.authenticateWithPassword(email, password, server);
+  await account.authenticateWithPassword('you@example.com', 'your_password', 'YOUR-SERVER');
   for (const a of account.accounts) console.log(a.accountId, a.accountNumber, a.name, a.live ? 'LIVE' : 'demo');
-  await account.connect(chosenAccountId); // let the user choose
+  await account.connect('the_account_id'); // let the user choose
 
   const service = new TradeLockerService(account);
   console.log(await service.balance());        // '10000.00' or undefined

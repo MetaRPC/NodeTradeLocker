@@ -25,7 +25,9 @@ async function startFake(options = {}) {
     const c = new pb.Command();
     c.setClientRequestId(call.request.getClientRequestId());
     c.setOperation(name[0].toUpperCase() + name.slice(1));
-    c.setState(pb.CommandState[s.tradeState ?? (s.rejectTrades ? 'REJECTED' : 'SUBMITTED')]);
+    const state = s.tradeStates?.shift() ?? s.tradeState ?? (s.rejectTrades ? 'REJECTED' : 'SUBMITTED');
+    if (typeof state === 'object') return cb(state);
+    c.setState(typeof state === 'number' ? state : pb.CommandState[state]);
     if (s.rejectTrades) c.setErrorCode('NOT_ENOUGH_MONEY');
     c.setUpdatedMs('9007199254740993');
     cb(null, c);
@@ -44,7 +46,7 @@ async function startFake(options = {}) {
   server.addService(grpcPb.ConnectionService, {
     connect(call, cb) {
       s.connectCalls++; s.idOnConnect = header(call, 'id'); let answered = false; call.on('cancelled', () => { if (!answered) s.connectCancelled = true; });
-      if (s.connectDelay) { const f = s.connectFailure; return setTimeout(() => finish(f), s.connectDelay); }
+      if (s.connectGate) { const f = s.connectFailure; s.connectGate.wait.then(() => finish(f)); return; }
       return finish(s.connectFailure);
       function finish(failure) {
       answered = true;
@@ -99,7 +101,7 @@ async function startFake(options = {}) {
       const list = s.symbolLists?.length ? s.symbolLists.shift() : s.symbols ?? (s.accountOf[header(call, 'id')] === '43' ? [['41', 'EURUSD'], ['7', 'XAUUSD']] : [['7', 'EURUSD']]);
       const reply = new pb.InstrumentsReply();
       for (const [id, name] of list) { const i = new pb.Instrument(); i.setId(id); i.setName(name); reply.addInstruments(i); }
-      setTimeout(() => cb(null, reply), s.symbolsDelay ?? 0);
+      Promise.resolve(s.symbolsGate?.wait).then(() => cb(null, reply));
     },
     symbolInfo(call, cb) { cb(null, new pb.Instrument()); },
     quote(call, cb) { const q = new pb.Quote(); q.setSymbolId(call.request.getSymbolId()); q.setBid(decimal('1.10')); cb(null, q); },
@@ -112,6 +114,7 @@ async function startFake(options = {}) {
     const next = s.commandAnswers.shift();
     s.onGetCommand?.();
     if (next && typeof next === 'object') return cb(next);
+    if (s.hangCommands) return;
     if (s.missingCommand) return cb(fail(grpc.status.NOT_FOUND, 'Command not found.'));
     const c = new pb.Command();
     c.setClientRequestId(call.request.getClientRequestId()); c.setOperation(call.request.getOperation());
@@ -119,6 +122,7 @@ async function startFake(options = {}) {
     c.setState(typeof state === 'number' ? state : pb.CommandState[state]);
     if (s.commandOrderId) c.setOrderId(s.commandOrderId);
     if (s.commandPositionId) c.setPositionId(s.commandPositionId);
+    if (s.commandConfirmed) { const p = new pb.Position(); p.setId(s.commandConfirmed); c.setConfirmedPosition(p); }
     cb(null, c);
   };
   server.addService(grpcPb.TradingHelperService, trading);
@@ -137,7 +141,7 @@ async function startFake(options = {}) {
             call.write(e);
           }
         }
-        s.burstDone = true;
+        call.end();
         return;
       }
       const q = new pb.Quote(); q.setSymbolId(call.request.getSymbolIdsList()[0]);
@@ -152,7 +156,7 @@ async function startFake(options = {}) {
       if (s.burst) {
         let n = 0;
         const timer = setInterval(() => {
-          if (++n > s.burst) { clearInterval(timer); s.burstDone = true; return; }
+          if (++n > s.burst) { clearInterval(timer); call.end(); return; } // the end tells the client that it has everything
           const p = new pb.Position(); p.setId('p' + n);
           const snap = new pb.Snapshot(); snap.addPositions(p);
           const e = new pb.StreamEvent(); e.setSequence(String(n)); e.setKind('snapshot'); e.setSnapshot(snap);

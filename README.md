@@ -10,7 +10,7 @@ Read accounts, stream prices and trade on TradeLocker from any Node.js app. You 
 
 ## Install
 
-Node.js 18 or newer. Install from GitHub:
+Node.js 18 or newer. In the folder of your project, install from GitHub (you need git):
 
 ```bash
 npm install github:MetaRPC/NodeTradeLocker
@@ -56,7 +56,16 @@ async function main() {
 main().catch((e) => { console.error(e.code ?? e.name, e.message); process.exitCode = 1; });
 ```
 
-Run the examples from a clone of this repository (run `npm install` first):
+Save the quick start as `quickstart.js` and run `node quickstart.js`.
+
+To run the examples:
+
+```bash
+git clone https://github.com/MetaRPC/NodeTradeLocker.git
+cd NodeTradeLocker
+npm install
+node examples/quickstart.js
+```
 
 | Command | What it does |
 | :-- | :-- |
@@ -68,7 +77,9 @@ Run the examples from a clone of this repository (run `npm install` first):
 They read `TRADELOCKER_EMAIL`, `TRADELOCKER_PASSWORD` and `TRADELOCKER_SERVER`.
 The API key comes from `MRPC_API_KEY`.
 
-**Ctrl+C** (and SIGTERM) stops an example at its next step, and it still disconnects. `trading.js` buys nothing when you press it before the buy. After the buy it tries once to close the position. It prints a warning when a position or a connection may still be open. Your own program needs such a handler too: Node.js skips `finally` on Ctrl+C. Windows can end a program without any signal (Task Manager); then nothing is closed.
+**Ctrl+C** (and SIGTERM) stops an example at its next step, and it still disconnects. `trading.js` buys nothing when you press it before the buy. After the buy it tries once to close the position. It prints a warning when a position or a connection may still be open. Your own program needs such a handler too: Node.js skips `finally` on Ctrl+C.
+
+**Closing the window** leaves little time: Windows ends the program about 5 seconds later, whatever it does. The examples then print the warnings first, send the close, and disconnect when it is answered or after 2 seconds. When the broker is slow, a position or a connection can stay open. A program that is ended without any signal (Task Manager, `kill -9`, power loss) closes nothing.
 
 ## Trial
 
@@ -91,7 +102,7 @@ Without a key the SDK uses `TRIAL`, and `account.isTrial` is true. A trial lasts
 - **`SUBMITTED` is not the end and `COMPLETED` does not mean "fully filled".** Use `waitForResult` or `buyMarketAndWait` and look at the real size of the position.
 - **Every call stays on the connection it started with**, also when you connect another account meanwhile.
 - A refused trade is a normal command with `state` `REJECTED` and an `errorCode`. It is not an exception.
-- **Netting accounts:** an order can change a position you already have. `buyMarketAndWait` tells you with `kind` and `filled`. Close only `filled` units.
+- **Netting accounts:** an order can change a position you already have. `buyMarketAndWait` tells you with `kind` and `filled`. Close only `filled` units. Without `filled` nobody can tell which units are yours.
 - Streams give a slow loop the newest state, not old events.
 - Reads are retried up to twice when the service is briefly unavailable. Streams subscribe again by themselves.
 - Errors are `ApiException`. Its `code` holds a stable reason such as `TERMINAL_INSTANCE_NOT_FOUND`.

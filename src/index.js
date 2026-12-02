@@ -22,13 +22,14 @@ var __exportStar = (this && this.__exportStar) || function(m, exports) {
     for (var p in m) if (p !== "default" && !Object.prototype.hasOwnProperty.call(exports, p)) __createBinding(exports, m, p);
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.decode = exports.encode = exports.pb = exports.EventStream = exports.TradeOutcomeUnknownError = exports.ApiException = void 0;
+exports.decode = exports.encode = exports.pb = exports.EventStream = exports.commandToPlain = exports.TradeOutcomeUnknownError = exports.ApiException = void 0;
 __exportStar(require("./TradeLockerAccount"), exports);
 __exportStar(require("./TradeLockerService"), exports);
 __exportStar(require("./TradeLockerSugar"), exports);
 var errors_1 = require("./errors");
 Object.defineProperty(exports, "ApiException", { enumerable: true, get: function () { return errors_1.ApiException; } });
 Object.defineProperty(exports, "TradeOutcomeUnknownError", { enumerable: true, get: function () { return errors_1.TradeOutcomeUnknownError; } });
+Object.defineProperty(exports, "commandToPlain", { enumerable: true, get: function () { return errors_1.commandToPlain; } });
 var stream_1 = require("./stream");
 Object.defineProperty(exports, "EventStream", { enumerable: true, get: function () { return stream_1.EventStream; } });
 __exportStar(require("./messages"), exports);

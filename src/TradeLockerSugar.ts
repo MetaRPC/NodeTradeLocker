@@ -4,7 +4,7 @@
 
 import * as grpc from '@grpc/grpc-js';
 import { onlyKeys } from './codec';
-import { ApiException, TradeOutcomeUnknownError, tagged } from './errors';
+import { ApiException, TradeOutcomeUnknownError, hide, tagged } from './errors';
 import type { CloseResult } from './errors';
 import { cancelled } from './sleep';
 import { TradeLockerAccount, newRequestId } from './TradeLockerAccount';
@@ -28,6 +28,10 @@ export interface MarketWaitOptions extends TradeOptions {
   /** How long to wait for the result, in milliseconds. Default 45000. */
   waitMs?: number;
 }
+
+/** A close without a final answer: its answer was lost, or its state can still change. */
+const isOpen = (r: CloseResult): boolean => r.error instanceof TradeOutcomeUnknownError || (r.command !== undefined
+  && r.command.state !== CommandState.COMPLETED && r.command.state !== CommandState.REJECTED && r.command.state !== CommandState.EXPIRED_BEFORE_DISPATCH);
 
 const CALL = ['signal', 'connectionId', 'timeoutMs'];
 const TRADE = [...CALL, 'clientRequestId'];
@@ -117,14 +121,14 @@ export class TradeLockerSugar {
    * position. It stops sending after an unknown outcome (a lost answer or the state EXECUTION_UNKNOWN); the rest is reported with
    * `attempted: false`. Look at `command.state` and `error` of every result: an error does not throw.
    * Only when you stop it (signal, `close()` of the account) it throws, with the results so far in `results` of the error: TradeOutcomeUnknownError
-   * when a close was sent, else an ApiException.
+   * when a close was sent (it names the newest close without a final answer), else an ApiException.
    */
   async closeAll(symbol?: string, options: CallOptions = {}): Promise<CloseResult[]> {
     onlyKeys(options, CALL, 'options');
     const pinned = this.service.pin(options);
     const { connectionId, signal } = pinned;
     const positions = await this.service.positions(symbol, pinned);
-    const results: CloseResult[] = positions.map((p) => ({ positionId: p.id, clientRequestId: newRequestId(), connectionId, attempted: false }));
+    const results: CloseResult[] = positions.map((p) => hide({ positionId: p.id, clientRequestId: newRequestId(), connectionId, attempted: false }, 'connectionId', connectionId));
     let stop: ApiException | undefined;
     for (const [i, result] of results.entries()) {
       if (signal?.aborted) { stop = cancelled(); break; }
@@ -141,7 +145,9 @@ export class TradeLockerSugar {
     }
     if (signal?.aborted) stop ??= cancelled();
     if (stop) {
-      const last = results.filter((r) => r.attempted).pop();
+      // The error names the close whose outcome is open: the newest one without a final answer. It need not be the last one that was sent.
+      const sent = results.filter((r) => r.attempted);
+      const last = sent.filter(isOpen).pop() ?? sent.pop();
       const e = last ? (last.error instanceof TradeOutcomeUnknownError ? last.error : new TradeOutcomeUnknownError('PositionClose', last.clientRequestId, connectionId, stop)) : stop;
       e.command ??= last?.command;
       e.results = results;

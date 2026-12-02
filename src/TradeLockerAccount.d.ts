@@ -56,7 +56,8 @@ export declare class TradeLockerAccount {
     /** The current connection id. Set by `connect`; pass a GUID to the constructor to keep the same id on every run. */
     get id(): string;
     /**
-     * Every connection this object opened, or may have opened when the answer to `connect` was lost, and did not disconnect, oldest first.
+     * Every connection this object opened, or may have opened when the answer to `connect` was lost, and did not disconnect, oldest first. Also the id
+     * of the constructor as soon as any call was sent with it: it may be open from an earlier run.
      * Each one is billed until it is disconnected: see `disconnectAll`.
      */
     get connectionIds(): readonly string[];
@@ -95,7 +96,7 @@ export declare class TradeLockerAccount {
         timeoutMs?: number;
     }): Promise<void>;
     /**
-     * Closes every connection of `connectionIds` and the current one, all at the same time, and ends their billing. A connection that is already
+     * Closes every connection of `connectionIds`, all at the same time, and ends their billing. A connection that is already
      * closed counts as done. It does not throw: it returns the ids that could not be closed. Those may still be open and billed.
      */
     disconnectAll(options?: {
@@ -170,6 +171,9 @@ export declare class TradeLockerAccount {
     private read;
     /** A trading call: one send, and an error that says so when the answer is lost. */
     private trade;
+    private noteUsed;
+    /** "Not found" ends the use of the constructor id, but not while an unclear Connect may still be opening it. */
+    private noteGone;
     private noteSent;
     private stream;
 }

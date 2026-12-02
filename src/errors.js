@@ -35,6 +35,8 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.TradeOutcomeUnknownError = exports.ApiException = exports.masked = void 0;
+exports.hide = hide;
+exports.commandToPlain = commandToPlain;
 exports.tagged = tagged;
 const grpc = __importStar(require("@grpc/grpc-js"));
 /** Statuses a service uses to refuse a call. The gRPC library itself makes up PERMISSION_DENIED and UNAUTHENTICATED too, see MADE_UP. */
@@ -46,10 +48,15 @@ const REFUSALS = [
 const REFUSALS_WITH_REASON = [...REFUSALS, grpc.status.RESOURCE_EXHAUSTED, grpc.status.UNIMPLEMENTED, grpc.status.ABORTED];
 /** Texts grpc-js writes itself when no gRPC status arrived. */
 const MADE_UP = /^(Received HTTP status code \d|Received RST_STREAM with code |Protocol not secure enough$|Bandwidth exhausted or memory limit exceeded$|Stream refused by server$|Connection dropped$|Call cancelled$|No message received$|Too many responses received$)/;
-/** Sets a property that printing and JSON do not show. */
+/** @internal Sets a property that printing, JSON and log libraries do not show. */
 function hide(target, name, value) {
-    Object.defineProperty(target, name, { value, writable: true, configurable: true, enumerable: false });
+    return Object.defineProperty(target, name, { value, writable: true, configurable: true, enumerable: false });
 }
+/**
+ * A `Command` as a plain object with its connection id, for another process or a file. Printing, JSON and spreading a command leave the connection
+ * id out. `waitForResult` and `resolveOutcome` take the plain object.
+ */
+function commandToPlain(command) { return { ...command, connectionId: command.connectionId }; }
 /** A connection id shortened for messages. */
 const masked = (id) => (id ? id.slice(0, 8) + '...' : '(none)');
 exports.masked = masked;
@@ -128,10 +135,10 @@ class ApiException extends Error {
     plain(withResults) {
         const e = this;
         // closeAll puts an error into its own results: there it is written without them
-        const results = !withResults ? undefined : this.results?.map((r) => ({ ...r, error: r.error instanceof ApiException ? r.error.plain(false) : r.error && { name: r.error.name, message: r.error.message } }));
+        const results = !withResults ? undefined : this.results?.map((r) => ({ ...r, connectionId: r.connectionId, command: r.command && commandToPlain(r.command), error: r.error instanceof ApiException ? r.error.plain(false) : r.error && { name: r.error.name, message: r.error.message } }));
         return JSON.parse(JSON.stringify({
             name: this.name, message: this.message, code: this.code, statusCode: this.statusCode, hasReason: this.hasReason, nothingSent: this.nothingSent,
-            clientRequestId: this.clientRequestId, connectionId: this.connectionId, operation: e.operation, orderType: e.orderType, command: this.command, results,
+            clientRequestId: this.clientRequestId, connectionId: this.connectionId, operation: e.operation, orderType: e.orderType, command: this.command && commandToPlain(this.command), results,
         }));
     }
     /** Builds the error again from `toPlain()`. */

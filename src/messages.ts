@@ -236,7 +236,7 @@ export interface Command {
   createdMs?: string;
   confirmedPosition?: Position;
   confirmedOrder?: Order;
-  /** The connection the trade was sent on. Set by the SDK. */
+  /** The connection the trade was sent on. Set by the SDK. Printing, JSON and spreading leave it out: see `commandToPlain`. */
   connectionId?: string;
   /** The type of the order (OrderSend only). Set by the SDK when it knows it. */
   orderType?: OrderType;

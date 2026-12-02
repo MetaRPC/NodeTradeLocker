@@ -4,8 +4,8 @@
 
 import * as grpc from '@grpc/grpc-js';
 import { onlyKeys, positiveText } from './codec';
-import { ApiException, TradeOutcomeUnknownError, tagged } from './errors';
-import { LEASE, isHeader, newRequestId } from './TradeLockerAccount';
+import { ApiException, TradeOutcomeUnknownError, hide, tagged } from './errors';
+import { LEASE, isHeader, newRequestId, normalId } from './TradeLockerAccount';
 import type { CallOptions, TradeLockerAccount } from './TradeLockerAccount';
 import { cancelled, duration, sleep } from './sleep';
 import { CommandState } from './messages';
@@ -51,13 +51,22 @@ export interface ResolveOptions extends WaitOptions {
 export interface MarketResult {
   /** The last known state. COMPLETED means "processing finished", not "fully filled". */
   command: Command;
-  /** The position the order opened or changed. Its `quantity` is the size of the WHOLE position. Undefined: no position was found. */
+  /**
+   * The position the order opened or changed. Only a position id in the command proves that: without one it is undefined, and the positions that
+   * appeared or changed are in `candidates`. Its `quantity` is the size of the WHOLE position.
+   */
   position?: Position;
   /** `new`: the order opened the position. `existing`: it was there before and the order changed it (a netting account). */
   kind?: 'new' | 'existing';
-  /** The units this order added to the position. Undefined: cannot tell. Close only these units. */
+  /** The units this order added to the position, never more than ordered. Undefined: cannot tell. Close only these units. */
   filled?: string;
-  /** Set when the result or the positions could not be read after the trade. Then a position may be open. */
+  /** Positions of the symbol that appeared or changed while the order ran, when the command names none. They can belong to other trades. */
+  candidates: Position[];
+  /** Positions of the symbol that were there before and are now gone, smaller or turned round. Then `note` says so. */
+  olderChanged: { before: Position; after?: Position }[];
+  /** A sentence for a person, when something cannot be told. */
+  note?: string;
+  /** Set when the positions could not be read after the trade. Then a position may be open. */
   positionsError?: unknown;
 }
 
@@ -222,6 +231,7 @@ export class TradeLockerService {
     const { operation, clientRequestId, orderType } = given;
     let connectionId = given.connectionId;
     if (connectionId && !isHeader(connectionId)) throw new TypeError('connectionId must be printable text');
+    if (connectionId) connectionId = normalId(connectionId);
     if (connectionId === undefined) {
       const sent = this.account.sentOn(operation, clientRequestId);
       if (sent.length > 1) {
@@ -242,7 +252,7 @@ export class TradeLockerService {
         const command = await this.account.getCommand(ref.operation, ref.clientRequestId, {
           signal, [LEASE]: { id: ref.connectionId, version: -1 }, timeoutMs: Math.min(this.account.callTimeoutMs, Math.max(left, 250)),
         });
-        last = ref.orderType ? { ...command, orderType: ref.orderType } : command;
+        last = ref.orderType ? hide({ ...command, orderType: ref.orderType }, 'connectionId', command.connectionId) : command;
         missingSince = 0;
         stopped(ref, signal, last, lost);
         if (FINAL.includes(last.state)) return { last };
@@ -274,9 +284,10 @@ export class TradeLockerService {
   }
 
   /**
-   * Buys or sells at market, waits for the result and looks for the position: by the position id of the command, else by comparing the positions
-   * before and after. No position found means: nothing was filled, or it is not visible yet. On a netting account the order can change an older
-   * position: then `kind` is `existing` and `filled` says how many units this order added. Sent exactly once.
+   * Buys or sells at market, waits for the result and looks for the position. Only the position id of the command makes a position this order's:
+   * another trade can open a position of the same size at the same time. Without that id `position` and `filled` are undefined and `candidates` lists
+   * what appeared or changed. On a netting account the order can change an older position: then `kind` is `existing`, and `olderChanged` lists older
+   * positions that are gone or smaller. Sent exactly once.
    * When the answer is lost it asks what happened; only when that stays unknown it throws TradeOutcomeUnknownError. Stopping it (signal,
    * `close()`) after the order was sent throws TradeOutcomeUnknownError too, with the last known command in `command`.
    */
@@ -299,19 +310,19 @@ export class TradeLockerService {
     }
     const ref = { operation: 'OrderSend', clientRequestId, connectionId: pinned.connectionId, orderType: 'market' as OrderType };
     try { command = await this.waitForResult(command, wait); } catch (e) { throw unknown(ref, e, command); }
-    if (command.state === CommandState.REJECTED || command.state === CommandState.EXPIRED_BEFORE_DISPATCH) return { command };
+    if (command.state === CommandState.REJECTED || command.state === CommandState.EXPIRED_BEFORE_DISPATCH) return { command, candidates: [], olderChanged: [] };
     const until = Date.now() + 5000;
     for (;;) {
       try {
         const timeoutMs = Math.min(this.account.callTimeoutMs, Math.max(until - Date.now(), 1000));
-        const found = changed(command, side, before, await this.positions(symbol, { ...pinned, timeoutMs }));
+        const result = compare(command, side, quantity, before, await this.positions(symbol, { ...pinned, timeoutMs }));
         stopped(ref, pinned.signal, command);
-        if (found) return { command, ...found };
+        // With an id: until that position is visible. Without: until something changed. At most 5 seconds.
+        if (result.position || (!ownPosition(command) && (result.candidates.length || result.olderChanged.length)) || Date.now() >= until) return result;
       } catch (e) {
         if (!(e instanceof ApiException) || e.nothingSent || pinned.signal?.aborted) throw unknown(ref, e, command);
-        if (Date.now() >= until || e.isRefusal) return { command, positionsError: e };
+        if (Date.now() >= until || e.isRefusal) return { command, candidates: [], olderChanged: [], positionsError: e };
       }
-      if (Date.now() >= until) return { command };
       try { await sleep(500, pinned.signal); } catch (e) { throw unknown(ref, e, command); }
     }
   }
@@ -328,25 +339,40 @@ function stopped(ref: CommandRef & { connectionId: string }, signal: AbortSignal
   if (signal?.aborted) throw unknown(ref, cancelled(), command, lost);
 }
 
-function changed(command: Command, side: Side, before: Position[], after: Position[]): { position: Position; kind: 'new' | 'existing'; filled?: string } | undefined {
+/** The id of the position the command itself names. */
+const ownPosition = (command: Command): string | undefined => command.positionId || command.confirmedPosition?.id || undefined;
+
+function compare(command: Command, side: Side, ordered: string, before: Position[], after: Position[]): MarketResult {
   const old = new Map(before.map((p) => [p.id, p]));
-  let position: Position | undefined;
-  if (command.positionId) position = after.find((p) => p.id === command.positionId);
-  else {
-    const fresh = after.filter((p) => p.side === side && !old.has(p.id));
-    const others = after.filter((p) => old.has(p.id) && (old.get(p.id)!.quantity !== p.quantity || old.get(p.id)!.side !== p.side));
-    if (fresh.length + others.length === 1) position = fresh[0] ?? others[0];
+  const now = new Map(after.map((p) => [p.id, p]));
+  const id = ownPosition(command);
+  const position = id ? now.get(id) : undefined;
+  const olderChanged = before.filter((p) => p.id !== position?.id).map((p) => ({ before: p, after: now.get(p.id) }))
+    .filter(({ before: was, after: is }) => !is || is.side !== was.side || subtract(was.quantity, is.quantity) !== undefined)
+    .map(({ before: was, after: is }) => ({ before: was, ...(is ? { after: is } : {}) }));
+  const result: MarketResult = { command, candidates: [], olderChanged };
+  if (position) {
+    const was = old.get(position.id);
+    const added = !was ? (position.side === side ? position.quantity : undefined)
+      : position.side === side && was.side === side ? subtract(position.quantity, was.quantity) : undefined;
+    result.position = position;
+    result.kind = was ? 'existing' : 'new';
+    // More than was ordered: somebody else added to it too, so nobody can tell which units are from this order.
+    if (added !== undefined && isDecimal(added) && subtract(added, ordered) === undefined) result.filled = added;
+    else result.note = 'It cannot be told which units of this position belong to the order.';
+  } else {
+    result.candidates = after.filter((p) => !old.has(p.id) || old.get(p.id)!.quantity !== p.quantity || old.get(p.id)!.side !== p.side);
+    if (result.candidates.length) result.note = 'Positions appeared or changed, but the command names none. They can belong to other trades.';
   }
-  if (!position) return undefined;
-  const was = old.get(position.id);
-  if (!was) return { position, kind: 'new', ...(position.side === side && position.quantity !== undefined ? { filled: position.quantity } : {}) };
-  const filled = position.side === side && was.side === side ? subtract(position.quantity, was.quantity) : undefined;
-  return { position, kind: 'existing', ...(filled === undefined ? {} : { filled }) };
+  if (olderChanged.length) result.note = 'An older position changed, cannot tell what this order did.';
+  return result;
 }
+
+const isDecimal = (text: string | undefined): text is string => text !== undefined && /^\d+(\.\d+)?$/.test(text);
 
 /** a - b as exact decimal text, or undefined when it is not greater than zero or not known. */
 function subtract(a: string | undefined, b: string | undefined): string | undefined {
-  if (a === undefined || b === undefined || !/^\d+(\.\d+)?$/.test(a) || !/^\d+(\.\d+)?$/.test(b)) return undefined;
+  if (!isDecimal(a) || !isDecimal(b)) return undefined;
   const places = Math.max(...[a, b].map((t) => t.split('.')[1]?.length ?? 0));
   const whole = (t: string): bigint => { const [i, f = ''] = t.split('.'); return BigInt(i + f.padEnd(places, '0')); };
   const d = whole(a) - whole(b);

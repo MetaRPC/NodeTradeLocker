@@ -38,6 +38,7 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.isHeader = exports.TradeLockerAccount = exports.LEASE = exports.grpcPb = void 0;
+exports.normalId = normalId;
 exports.newRequestId = newRequestId;
 const grpc = __importStar(require("@grpc/grpc-js"));
 const crypto_1 = require("crypto");
@@ -92,6 +93,8 @@ class TradeLockerAccount {
     #callTimeoutMs;
     #connection;
     #givenId;
+    /** The id of the constructor was used: it may be open, also when it was opened by an earlier run. */
+    #givenUsed = false;
     #opened = [];
     /** Connect calls that are running now: the id that is being tried. */
     #connecting = new Map();
@@ -119,7 +122,7 @@ class TradeLockerAccount {
         this.#secure = secure;
         if (options.id && !GUID.test(options.id))
             throw new TypeError('The connection id must be a GUID.');
-        this.#givenId = this.#connection = options.id ?? '';
+        this.#givenId = this.#connection = normalId(options.id ?? '');
         this.#callTimeoutMs = (0, sleep_1.duration)(options.callTimeoutMs ?? 30000, 'callTimeoutMs');
         this.#streamSilenceMs = (0, sleep_1.duration)(options.streamSilenceMs ?? 45000, 'streamSilenceMs');
         this.#channel = new grpc.Channel('dns:' + target, secure ? grpc.credentials.createSsl() : grpc.credentials.createInsecure(), {
@@ -143,10 +146,13 @@ class TradeLockerAccount {
     /** The current connection id. Set by `connect`; pass a GUID to the constructor to keep the same id on every run. */
     get id() { return this.#connection; }
     /**
-     * Every connection this object opened, or may have opened when the answer to `connect` was lost, and did not disconnect, oldest first.
+     * Every connection this object opened, or may have opened when the answer to `connect` was lost, and did not disconnect, oldest first. Also the id
+     * of the constructor as soon as any call was sent with it: it may be open from an earlier run.
      * Each one is billed until it is disconnected: see `disconnectAll`.
      */
-    get connectionIds() { return [...this.#opened]; }
+    get connectionIds() {
+        return this.#givenUsed && !this.#opened.includes(this.#givenId) ? [...this.#opened, this.#givenId] : [...this.#opened];
+    }
     /** True without an own API key: about 15 minutes, 3 connections per sign-in, and the service chooses the connection ids. */
     get isTrial() { return this.#apiKey === 'TRIAL'; }
     /** The grant of the last sign-in. Keep it to connect again without a new sign-in: `connect(accountId, grantId)`. */
@@ -170,7 +176,7 @@ class TradeLockerAccount {
         const reply = await this.once('Authentication', 'authenticate', (0, codec_1.encode)('AuthenticationRequest', request), 'AuthenticationReply', undefined, options);
         this.#grant = reply.grantId;
         this.#providerAccounts = [...reply.accounts];
-        return reply;
+        return (0, errors_1.hide)(reply, 'grantId', reply.grantId);
     }
     /**
      * Opens one account of the grant. Fills `id`. Not retried, and it does not close an earlier connection (see `connectionIds`).
@@ -180,7 +186,7 @@ class TradeLockerAccount {
      */
     async connect(accountId, grantId, options = {}) {
         const message = (0, codec_1.encode)('ConnectRequest', { accountId, grantId: grantId ?? this.#grant });
-        const tried = options.connectionId || this.#givenId || this.#unclear.get(accountId) || (0, crypto_1.randomUUID)();
+        const tried = normalId(options.connectionId ?? '') || this.#givenId || this.#unclear.get(accountId) || (0, crypto_1.randomUUID)();
         if (!GUID.test(tried))
             throw new TypeError('The connection id must be a GUID.');
         this.ready(undefined, options.signal);
@@ -226,7 +232,7 @@ class TradeLockerAccount {
         this.state(data.id).unclearUntil = undefined;
         this.remember(data.id);
         this.renew(data);
-        return data;
+        return (0, errors_1.hide)(data, 'id', data.id);
     }
     /** Stops waiting when the caller aborts; the call goes on. */
     unlessAborted(call, signal, connectionId) {
@@ -249,7 +255,7 @@ class TradeLockerAccount {
         const data = present((await this.read('Connection', 'connectByToken', (0, codec_1.encode)('Empty', {}), 'ConnectionReply', options)).data);
         this.remember(data.id);
         this.renew(data);
-        return data;
+        return (0, errors_1.hide)(data, 'id', data.id);
     }
     /** Repairs the broker link of the connection. Nothing is sent to the market. Not retried. */
     async reconnect(force = false, options = {}) {
@@ -258,16 +264,16 @@ class TradeLockerAccount {
         const data = present((await this.once('Connection', 'reconnect', message, 'ReconnectReply', lease, options)).data);
         if (GUID.test(lease.id))
             this.remember(lease.id);
-        return data;
+        return (0, errors_1.hide)(data, 'id', data.id);
     }
     /**
      * Closes a connection (default: the current one) and ends its billing. Open positions and orders stay at the broker. Not retried.
      * It takes at most 10 seconds and cannot be cancelled, so that it also works while your program is being stopped.
      */
     async disconnect(connectionId, options = {}) {
-        if (connectionId !== undefined && typeof connectionId !== 'string')
+        if (connectionId !== undefined && connectionId !== '' && !(0, exports.isHeader)(connectionId))
             throw new TypeError('disconnect takes a connection id');
-        const id = connectionId || this.#connection;
+        const id = normalId(connectionId || this.#connection);
         const timeoutMs = (0, sleep_1.duration)(options.timeoutMs ?? Math.min(10_000, this.#callTimeoutMs), 'timeoutMs');
         const until = Date.now() + timeoutMs;
         for (;;) {
@@ -293,7 +299,7 @@ class TradeLockerAccount {
         }
     }
     /**
-     * Closes every connection of `connectionIds` and the current one, all at the same time, and ends their billing. A connection that is already
+     * Closes every connection of `connectionIds`, all at the same time, and ends their billing. A connection that is already
      * closed counts as done. It does not throw: it returns the ids that could not be closed. Those may still be open and billed.
      */
     async disconnectAll(options = {}) {
@@ -307,16 +313,14 @@ class TradeLockerAccount {
                 this.state(id).unclearUntil = Date.now() + UNCLEAR_MS;
             }
         }
-        // The id that is in use counts too, also when it was only given to the constructor: it may be open from an earlier run.
-        const current = this.#connection;
-        const ids = [...this.#opened, ...(current && !this.state(current).ended && !this.#opened.some((x) => same(x, current)) ? [current] : [])];
+        const ids = this.connectionIds;
         const results = await Promise.all(ids.map(async (id) => {
             try {
                 await this.disconnect(id, { timeoutMs });
                 return undefined;
             }
             catch (e) {
-                return e instanceof errors_1.ApiException && e.code === 'TERMINAL_INSTANCE_NOT_FOUND' && !this.#opened.includes(id) ? undefined : id;
+                return e instanceof errors_1.ApiException && e.code === 'TERMINAL_INSTANCE_NOT_FOUND' && !this.connectionIds.includes(id) ? undefined : id;
             }
         }));
         return results.filter((id) => id !== undefined);
@@ -329,6 +333,8 @@ class TradeLockerAccount {
         const at = this.#opened.findIndex((x) => same(x, id));
         if (at >= 0)
             this.#opened.splice(at, 1);
+        if (same(id, this.#givenId))
+            this.#givenUsed = false;
         for (const [account, unclear] of this.#unclear)
             if (same(unclear, id))
                 this.#unclear.delete(account);
@@ -356,7 +362,7 @@ class TradeLockerAccount {
                 stream.recheck();
     }
     state(id) {
-        const key = canonical(id);
+        const key = normalId(id);
         let state = this.#states.get(key);
         if (!state)
             this.#states.set(key, state = { lease: 0, symbols: 0 });
@@ -368,7 +374,7 @@ class TradeLockerAccount {
             return options[exports.LEASE];
         if (options?.connectionId !== undefined && !(0, exports.isHeader)(options.connectionId))
             throw new TypeError('connectionId must be printable text and not empty');
-        const id = options?.connectionId ?? this.#connection;
+        const id = normalId(options?.connectionId ?? this.#connection);
         return { id, version: this.state(id).lease };
     }
     /** @internal The options with the connection of this moment, for a helper of several steps. */
@@ -429,7 +435,7 @@ class TradeLockerAccount {
         const lease = this.lease(options);
         const connectionId = lease.id;
         const command = await this.read('TradingHelper', 'getCommand', (0, codec_1.encode)('GetCommandRequest', { operation, clientRequestId }), 'Command', { ...options, [exports.LEASE]: lease });
-        return { ...command, connectionId };
+        return (0, errors_1.hide)(command, 'connectionId', connectionId);
     }
     // ---------------------------------------------------------------- trading: sent exactly once, never replayed
     /** Places an order. Quantities are UNITS, not lots. */
@@ -530,12 +536,14 @@ class TradeLockerAccount {
         if (this.#connecting.size)
             await this.settled(lease, options.signal);
         this.ready(lease, options.signal);
+        if (service !== 'Connection' || (method !== 'connect' && method !== 'disconnect'))
+            this.noteUsed(lease);
         const message = await new Promise((resolve, reject) => {
             const deadline = Date.now() + timeoutMs;
             const call = this.#clients[service][method](request, this.metadata(lease?.id ?? ''), { deadline }, (error, value) => {
                 options.signal?.removeEventListener('abort', abort);
                 if (error)
-                    reject(errors_1.ApiException.from(error));
+                    reject(this.noteGone(lease, errors_1.ApiException.from(error)));
                 else
                     resolve(value);
             });
@@ -582,7 +590,7 @@ class TradeLockerAccount {
                 const command = await this.once('TradingHelper', operation[0].toLowerCase() + operation.slice(1), message, 'Command', lease, options);
                 if (!command.operation && command.state === 'COMMAND_STATE_UNSPECIFIED')
                     throw new errors_1.ApiException('UNKNOWN', 'The answer was empty.', grpc.status.UNKNOWN);
-                return { ...command, connectionId, ...(orderType ? { orderType } : {}) };
+                return (0, errors_1.hide)({ ...command, ...(orderType ? { orderType } : {}) }, 'connectionId', connectionId);
             }
             catch (e) {
                 if (e instanceof errors_1.ApiException && (e.isRefusal || e.nothingSent))
@@ -590,6 +598,16 @@ class TradeLockerAccount {
                 throw new errors_1.TradeOutcomeUnknownError(operation, clientRequestId, connectionId, errors_1.ApiException.from(e), orderType);
             }
         });
+    }
+    noteUsed(lease) {
+        if (lease?.id && lease.id === this.#givenId)
+            this.#givenUsed = true;
+    }
+    /** "Not found" ends the use of the constructor id, but not while an unclear Connect may still be opening it. */
+    noteGone(lease, e) {
+        if (lease?.id && lease.id === this.#givenId && e.code === 'TERMINAL_INSTANCE_NOT_FOUND' && Date.now() >= (this.state(lease.id).unclearUntil ?? 0))
+            this.#givenUsed = false;
+        return e;
     }
     noteSent(key, connectionId) {
         let ids = this.#sentOn.get(key);
@@ -605,7 +623,8 @@ class TradeLockerAccount {
         const method = name[0].toLowerCase() + name.slice(1);
         const stream = new stream_1.EventStream({
             name, connectionId: lease.id, silenceMs: this.#streamSilenceMs, signal: options.signal, onReconnect: options.onReconnect,
-            open: () => this.#clients.SubscriptionService[method](request, this.metadata(lease.id)),
+            open: () => { this.noteUsed(lease); return this.#clients.SubscriptionService[method](request, this.metadata(lease.id)); },
+            failed: (e) => { this.noteGone(lease, e); },
             check: () => this.ready(lease),
             settled: () => this.settled(lease),
             ended: (s) => { this.#streams.delete(s); },
@@ -621,8 +640,14 @@ exports.TradeLockerAccount = TradeLockerAccount;
 /** Text that can be sent as a header. */
 const isHeader = (text) => typeof text === 'string' && /^[\x21-\x7e]+$/.test(text);
 exports.isHeader = isHeader;
-const canonical = (id) => id.replace(/-/g, '').toLowerCase();
-const same = (a, b) => canonical(a) === canonical(b);
+/** @internal The spelling the service uses for a connection id: lower case with dashes. Other text stays as it is. */
+function normalId(id) {
+    if (!GUID.test(id))
+        return id;
+    const x = id.replace(/-/g, '').toLowerCase();
+    return `${x.slice(0, 8)}-${x.slice(8, 12)}-${x.slice(12, 16)}-${x.slice(16, 20)}-${x.slice(20)}`;
+}
+const same = (a, b) => normalId(a) === normalId(b);
 /** A new request id: 32 hexadecimal characters. */
 function newRequestId() { return (0, crypto_1.randomUUID)().replace(/-/g, ''); }
 function present(data) {

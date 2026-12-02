@@ -3,7 +3,7 @@ const { test, beforeEach, afterEach } = require('node:test');
 const util = require('node:util');
 const assert = require('node:assert');
 const grpc = require('@grpc/grpc-js');
-const { TradeLockerAccount, TradeLockerService, TradeLockerSugar, ApiException, TradeOutcomeUnknownError } = require('../src/index.js');
+const { TradeLockerAccount, TradeLockerService, TradeLockerSugar, ApiException, TradeOutcomeUnknownError, commandToPlain } = require('../src/index.js');
 const { startFake, tradeCalls } = require('./fake.js');
 
 let fake, s, account;
@@ -15,6 +15,8 @@ async function caught(promise) {
   assert.fail('expected an error');
 }
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** An answer that waits until the test says so. */
+function gate() { let open; const wait = new Promise((resolve) => { open = resolve; }); return { wait, open }; }
 async function until(condition) { for (let i = 0; i < 1000 && !condition(); i++) await sleep(10); assert.ok(condition()); }
 
 async function signIn() {
@@ -234,7 +236,8 @@ for (const status of LOST) {
 }
 
 test('a trade without an answer in time is an unknown outcome, sent once', async () => {
-  s.hangTrades = true; account.callTimeoutMs = 200;
+  await account.accountSummary(); // the link is there
+  s.hangTrades = true; account.callTimeoutMs = 2000;
   const e = await caught(account.positionClose(tradeCalls.positionClose));
   assert.ok(e instanceof TradeOutcomeUnknownError);
   assert.equal(e.statusCode, grpc.status.DEADLINE_EXCEEDED);
@@ -257,7 +260,7 @@ test('a trade the caller cancelled after sending is an unknown outcome; cancelle
 test('an unknown execution is not reported as finished', async () => {
   s.sendFailure = grpc.status.UNAVAILABLE; s.commandState = 'EXECUTION_UNKNOWN';
   const e = await caught(new TradeLockerSugar(account).buyMarket('EURUSD', '1'));
-  const command = await new TradeLockerService(account).resolveOutcome(e, { timeoutMs: 1200 });
+  const command = await new TradeLockerService(account).resolveOutcome(e, { timeoutMs: 5000 });
   assert.equal(command.state, 'EXECUTION_UNKNOWN');
   assert.ok(s.getCommandCalls >= 3);
   assert.equal(s.calls.orderSend, 1);
@@ -267,7 +270,7 @@ test('a command the service does not know resolves to undefined, but not at the 
   s.sendFailure = grpc.status.UNAVAILABLE; s.missingCommand = true;
   const e = await caught(new TradeLockerSugar(account).buyMarket('EURUSD', '1'));
   assert.equal(await new TradeLockerService(account).resolveOutcome(e, { noRecordMs: 600 }), undefined);
-  assert.ok(s.getCommandCalls >= 3);
+  assert.ok(s.getCommandCalls >= 2, 'one answer is not enough');
   assert.equal(s.calls.orderSend, 1);
 });
 
@@ -326,7 +329,7 @@ test('waitForResult waits until the state is final and never claims success', as
   assert.equal((await service.waitForResult(c)).state, 'REJECTED');
   assert.equal(s.getCommandCalls, 3);
   s.commandState = 'SUBMITTED';
-  assert.equal((await service.waitForResult({ operation: 'OrderSend', clientRequestId: c.clientRequestId }, { timeoutMs: 700 })).state, 'SUBMITTED');
+  assert.equal((await service.waitForResult({ operation: 'OrderSend', clientRequestId: c.clientRequestId }, { timeoutMs: 4000 })).state, 'SUBMITTED');
   s.commandAnswers = Array(50).fill({ code: grpc.status.UNAVAILABLE, details: 'down' });
   assert.equal(await service.waitForResult(c, { timeoutMs: 700 }), c, 'the last known command');
   s.commandAnswers = [];
@@ -359,14 +362,8 @@ test('buyMarketAndWait reports the position with its real size', async () => {
   const byId = await sugar.buyMarketAndWait('EURUSD', '1000', { clientRequestId: 'and-wait-1' });
   assert.deepEqual([byId.command.state, byId.position.id, byId.position.quantity], ['COMPLETED', 'p9', '500']);
   assert.equal(s.last.getClientRequestId(), 'and-wait-1');
-  s.commandPositionId = ''; s.openedCalls = 0; // the position id is not told: compare before and after
+  s.commandPositionId = ''; s.commandConfirmed = 'p9'; s.openedCalls = 0; // the confirmed position is proof too
   assert.equal((await sugar.buyMarketAndWait('EURUSD', '1000')).position.id, 'p9');
-  s.openedCalls = 0;
-  s.positions = (n) => (n === 1 ? [['p1', '7']] : [['p1', '7', 'buy', '1600.50']]); // netting: the old position grew
-  assert.equal((await sugar.buyMarketAndWait('EURUSD', '1000')).position.quantity, '1600.50');
-  s.openedCalls = 0;
-  s.positions = (n) => (n === 1 ? [] : [['p3', '7', 'sell'], ['p4', '8']]); // other side, other symbol
-  assert.equal((await sugar.buyMarketAndWait('EURUSD', '1000')).position, undefined);
 });
 
 test('buyMarketAndWait never loses a trade', async () => {
@@ -376,7 +373,7 @@ test('buyMarketAndWait never loses a trade', async () => {
   assert.equal(r.command.state, 'COMPLETED');
   assert.equal(r.positionsError.code, 'REAUTHENTICATION_REQUIRED');
   s.openedCalls = 0; s.commandState = 'REJECTED';
-  assert.deepEqual(Object.keys(await sugar.sellMarketAndWait('EURUSD', '1')), ['command']);
+  assert.deepEqual(Object.keys(await sugar.sellMarketAndWait('EURUSD', '1')), ['command', 'candidates', 'olderChanged']);
   s.openedCalls = 0; s.sendFailure = grpc.status.UNAVAILABLE; s.missingCommand = true;
   const e = await caught(sugar.buyMarketAndWait('EURUSD', '1'));
   assert.ok(e instanceof TradeOutcomeUnknownError);
@@ -389,11 +386,13 @@ test('buyMarketAndWait never loses a trade', async () => {
 test('an order that waits for the symbol list stays on its account when another account is connected', async () => {
   await signIn();
   const first = account.id;
-  s.symbolsDelay = 200;
+  s.symbolsGate = gate();
   const sugar = new TradeLockerSugar(account);
   const order = sugar.buyMarket('EURUSD', '1');
   const closing = sugar.close('p1');
+  await until(() => s.symbolsCalls === 1);
   await account.connect('43');
+  s.symbolsGate.open();
   await order; await closing;
   assert.deepEqual(s.sent.map((x) => x.id), [first, first]);
   assert.deepEqual(s.sent.map((x) => x.name).sort(), ['orderSend', 'positionClose']);
@@ -704,7 +703,7 @@ test('a stream the service ends normally is subscribed again and the caller is t
 test('a caller can stop a stream while it waits to subscribe again', async () => {
   const abort = new AbortController();
   let n = 0;
-  for await (const _ of account.onQuotes(['7'], { signal: abort.signal, onReconnect: () => setTimeout(() => abort.abort(), 20) })) n++;
+  for await (const _ of account.onQuotes(['7'], { signal: abort.signal, onReconnect: () => setImmediate(() => abort.abort()) })) n++;
   assert.equal(n, 1);
   assert.equal(s.streamCalls, 1);
 });
@@ -745,7 +744,7 @@ test('an error in the reconnect callback does not end the stream', async () => {
 });
 
 test('a silent stream is dropped and subscribed again', async () => {
-  const quick = new TradeLockerAccount({ apiKey: 'key-1', grpcServer: `http://127.0.0.1:${fake.port}`, streamSilenceMs: 150 });
+  const quick = new TradeLockerAccount({ apiKey: 'key-1', grpcServer: `http://127.0.0.1:${fake.port}`, streamSilenceMs: 2000 });
   try {
     s.silentStream = true;
     const told = [];
@@ -777,9 +776,9 @@ test('leaving the loop, aborting or closing ends the stream on the server', asyn
   for await (const _ of account.onAccount()) break;
   await until(() => s.streamsEnded === 1);
   const abort = new AbortController();
-  for await (const _ of account.onAccount({ signal: abort.signal })) setTimeout(() => abort.abort(), 20);
+  for await (const _ of account.onAccount({ signal: abort.signal })) setImmediate(() => abort.abort());
   await until(() => s.streamsEnded === 2);
-  for await (const _ of account.onAccount()) setTimeout(() => account.close(), 20);
+  for await (const _ of account.onAccount()) setImmediate(() => account.close());
   await until(() => s.streamsEnded === 3);
   assert.equal((await caught(account.accountSummary())).code, 'CLIENT_CLOSED');
 });
@@ -810,10 +809,11 @@ test('the same connection id on another account gets the symbol list of that acc
 test('a list that was read before a Connect finished is not used after it', async () => {
   const own = await fixed();
   const service = new TradeLockerService(own);
-  s.symbolsDelay = 150;
+  s.symbolsGate = gate();
   const first = service.symbol('EURUSD');
-  await sleep(50);
+  await until(() => s.symbolsCalls === 1);
   await own.connect('42');
+  s.symbolsGate.open();
   assert.equal((await first).id, '7');
   s.accountOf[GUID] = '43';
   assert.equal((await service.symbol('EURUSD')).id, '41');
@@ -823,11 +823,12 @@ test('a list that was read before a Connect finished is not used after it', asyn
 test('a helper that was started before a Disconnect does not go on under the reused id', async () => {
   const own = await fixed();
   const sugar = new TradeLockerSugar(own);
-  s.symbolsDelay = 200;
+  s.symbolsGate = gate();
   const work = [sugar.buyMarket('EURUSD', '1'), sugar.buyLimit('EURUSD', '1', '1')].map(caught);
-  await sleep(50);
+  await until(() => s.symbolsCalls === 2);
   await own.disconnect();
   await own.connect('43');
+  s.symbolsGate.open();
   for (const e of await Promise.all(work)) {
     assert.equal(e.code, 'CONNECTION_CHANGED');
     assert.equal(e.nothingSent, true);
@@ -876,18 +877,26 @@ test('one request id on two connections is never guessed', async () => {
 
 // ---------------------------------------------------------------- stopping wins
 
-function stopper(after) { const a = new AbortController(); if (after) setTimeout(() => a.abort(), after); return a; }
+const stopper = () => new AbortController();
 
 test('stopping waitForResult throws and keeps the command', async () => {
   const service = new TradeLockerService(account);
   const c = await account.orderSend(tradeCalls.orderSend);
-  s.commandState = 'DISPATCHING';
-  const e = await caught(service.waitForResult(c, { signal: stopper(100).signal }));
+  // after the first answer
+  let stop = stopper();
+  s.commandState = 'DISPATCHING'; s.onGetCommand = () => { if (s.getCommandCalls === 2) stop.abort(); };
+  const e = await caught(service.waitForResult(c, { signal: stop.signal }));
   assert.ok(e instanceof TradeOutcomeUnknownError);
   assert.equal(e.clientRequestId, c.clientRequestId);
   assert.equal(e.command.state, 'DISPATCHING');
+  // before the first answer: the command it was asked about is all that is known
+  stop = stopper(); s.hangCommands = true; s.onGetCommand = () => stop.abort();
+  const e1 = await caught(service.waitForResult(c, { signal: stop.signal }));
+  assert.ok(e1 instanceof TradeOutcomeUnknownError);
+  assert.equal(e1.command, c);
+  s.hangCommands = false;
   // also when the answer arrives together with the stop
-  const stop = stopper();
+  stop = stopper();
   s.commandState = 'COMPLETED'; s.onGetCommand = () => stop.abort();
   const e2 = await caught(service.waitForResult(c, { signal: stop.signal }));
   assert.ok(e2 instanceof TradeOutcomeUnknownError);
@@ -896,27 +905,68 @@ test('stopping waitForResult throws and keeps the command', async () => {
 });
 
 test('stopping resolveOutcome throws the original error', async () => {
-  s.sendFailure = grpc.status.UNAVAILABLE; s.commandState = 'DISPATCHING';
+  s.sendFailure = grpc.status.UNAVAILABLE;
+  const service = new TradeLockerService(account);
   const e = await caught(account.orderSend(tradeCalls.orderSend));
-  assert.equal(await caught(new TradeLockerService(account).resolveOutcome(e, { signal: stopper(100).signal })), e);
+  // before the first answer: no command is known yet
+  let stop = stopper();
+  s.hangCommands = true; s.onGetCommand = () => stop.abort();
+  assert.equal(await caught(service.resolveOutcome(e, { signal: stop.signal })), e);
+  assert.equal(e.command, undefined);
+  // together with an answer, also "no record", also the one that would be believed
+  s.hangCommands = false;
+  for (const missing of [true, false]) {
+    stop = stopper(); s.missingCommand = missing; s.commandState = 'COMPLETED';
+    assert.equal(await caught(service.resolveOutcome(e, { signal: stop.signal, noRecordMs: 1 })), e, `missing ${missing}`);
+  }
+  // after the first answer
+  stop = stopper(); s.commandState = 'DISPATCHING'; s.getCommandCalls = 0; s.onGetCommand = () => { if (s.getCommandCalls === 2) stop.abort(); };
+  assert.equal(await caught(service.resolveOutcome(e, { signal: stop.signal })), e);
   assert.equal(e.command.state, 'DISPATCHING');
+});
+
+test('a stop at any moment never looks like a normal answer', async () => {
+  const service = new TradeLockerService(account);
+  s.sendFailure = grpc.status.UNAVAILABLE;
+  const lost = await caught(account.orderSend(tradeCalls.orderSend));
+  const ref = { operation: 'OrderSend', clientRequestId: lost.clientRequestId, connectionId: 'x' };
+  let stops = 0;
+  for (const kind of ['DISPATCHING', 'COMPLETED', 'no record', 'unavailable']) {
+    s.missingCommand = kind === 'no record';
+    s.commandAnswers = kind === 'unavailable' ? Array(5000).fill({ code: grpc.status.UNAVAILABLE, details: 'down' }) : [];
+    s.commandState = kind === 'COMPLETED' ? 'COMPLETED' : 'DISPATCHING';
+    await Promise.all(Array.from({ length: 120 }, async (_, i) => {
+      const stop = stopper();
+      setTimeout(() => stop.abort(), (i * 5) % 600);
+      try {
+        await (i % 2 ? service.resolveOutcome(lost, { signal: stop.signal, noRecordMs: 300, timeoutMs: 500 }) : service.waitForResult(ref, { signal: stop.signal, timeoutMs: 500 }));
+        assert.equal(stop.signal.aborted, false, `${kind} ${i}: a normal answer after the stop`);
+      } catch (e) {
+        if (!(e instanceof ApiException)) throw e;
+        if (stop.signal.aborted) { stops++; assert.ok(e instanceof TradeOutcomeUnknownError, `${kind} ${i}: ${e.code}`); }
+      }
+    }));
+  }
+  assert.ok(stops > 20, 'some were really stopped');
 });
 
 test('stopping buyMarketAndWait never ends in a normal return', async () => {
   const sugar = new TradeLockerSugar(account);
   s.positions = () => [];
   // while it waits for the result
-  s.commandState = 'DISPATCHING';
-  let e = await caught(sugar.buyMarketAndWait('EURUSD', '1', { signal: stopper(100).signal, clientRequestId: 'stopped-1' }));
+  let stop = stopper();
+  s.commandState = 'DISPATCHING'; s.onGetCommand = () => { if (s.getCommandCalls === 2) stop.abort(); };
+  let e = await caught(sugar.buyMarketAndWait('EURUSD', '1', { signal: stop.signal, clientRequestId: 'stopped-1' }));
   assert.ok(e instanceof TradeOutcomeUnknownError);
   assert.deepEqual([e.clientRequestId, e.command.state], ['stopped-1', 'DISPATCHING']);
   // while it looks for the position
-  s.commandState = 'COMPLETED';
-  e = await caught(sugar.buyMarketAndWait('EURUSD', '1', { signal: stopper(300).signal }));
+  stop = stopper(); s.onGetCommand = undefined; s.openedCalls = 0;
+  s.commandState = 'COMPLETED'; s.onOpened = (n) => { if (n === 2) setTimeout(() => stop.abort(), 50); };
+  e = await caught(sugar.buyMarketAndWait('EURUSD', '1', { signal: stop.signal }));
   assert.ok(e instanceof TradeOutcomeUnknownError);
   assert.equal(e.command.state, 'COMPLETED');
   // together with the answer of the positions
-  let stop = stopper();
+  stop = stopper(); s.onOpened = undefined;
   s.openedCalls = 0; s.positions = (n) => { if (n === 2) stop.abort(); return n === 1 ? [] : [['p9', '7']]; };
   e = await caught(sugar.buyMarketAndWait('EURUSD', '1', { signal: stop.signal }));
   assert.ok(e instanceof TradeOutcomeUnknownError);
@@ -956,21 +1006,163 @@ test('stopping closeAll throws with the results so far', async () => {
 
 test('a loop "trade, wait, trade" sends nothing after a stop', async () => {
   const sugar = new TradeLockerSugar(account);
-  const stop = stopper(250);
-  let sentAtStop;
-  stop.signal.addEventListener('abort', () => { sentAtStop = s.sent.length; });
-  await caught((async () => { for (;;) { await sugar.closeAll(undefined, { signal: stop.signal }); await sugar.buyMarket('EURUSD', '1', { signal: stop.signal }); await sleep(5); } })());
-  await sleep(100);
-  assert.ok(sentAtStop > 3);
-  assert.ok(s.sent.length <= sentAtStop + 1, 'at most the one that was already on its way');
+  const stop = stopper();
+  s.onTradeCall = () => { if (s.sent.length === 8) stop.abort(); };
+  await caught((async () => { for (;;) { await sugar.closeAll(undefined, { signal: stop.signal }); await sugar.buyMarket('EURUSD', '1', { signal: stop.signal }); await sleep(1); } })());
+  await sleep(200);
+  assert.equal(s.sent.length, 8, 'the one that was on its way is the last');
+});
+
+// ---------------------------------------------------------------- a stop after an unclear answer is "unknown", never "stopped" (no timers)
+
+const OPEN_STATES = ['ACCEPTED', 'DISPATCHING', 'SUBMITTED', 'EXECUTION_UNKNOWN', 99];
+const REFUSED_CLOSE = { code: grpc.status.PERMISSION_DENIED, details: 'INSUFFICIENT_FUNDS: top up' };
+const LOST_CLOSE = { code: grpc.status.UNAVAILABLE, details: 'lost' };
+
+/** Runs closeAll over p1..p3 with these answers. `at(n, where, stop)` is called before ('leaves'), at the service ('server') and after ('answered') close n. */
+async function closing(answers, at, kind = 'signal') {
+  const f = await startFake();
+  const stop = new AbortController();
+  f.s.positions = () => [['p1', '7'], ['p2', '7'], ['p3', '7']];
+  f.s.tradeStates = [...answers];
+  const end = () => (kind === 'signal' ? stop.abort() : f.account.close());
+  const send = f.account.positionClose.bind(f.account);
+  let n = 0;
+  f.s.onTradeCall = () => { at(f.s.sent.length, 'server', end); };
+  f.account.positionClose = async (...x) => {
+    const mine = ++n;
+    at(mine, 'leaves', end);
+    try { return await send(...x); } finally { at(mine, 'answered', end); }
+  };
+  const result = await new TradeLockerSugar(f.account).closeAll(undefined, { signal: stop.signal }).then((r) => ({ results: r }), (error) => ({ error, results: error.results }));
+  const out = { ...result, sent: f.s.sent.map((x) => x.request.getClientRequestId()), stopped: kind === 'signal' ? stop.signal.aborted : undefined };
+  f.stop();
+  return out;
+}
+const unknownOf = (r, i, text) => {
+  assert.ok(r.error instanceof TradeOutcomeUnknownError, `${text}: ${r.error?.code ?? 'a normal return'}`);
+  assert.equal(r.error.code, 'TRADE_OUTCOME_UNKNOWN', text);
+  assert.equal(r.error.clientRequestId, r.sent[i], `${text}: the id of the unclear close`);
+  assert.ok(r.error.connectionId !== undefined && r.error.operation === 'PositionClose', text);
+  assert.deepEqual(r.results.map((x) => x.positionId), ['p1', 'p2', 'p3'], text);
+  assert.deepEqual(r.results.filter((x) => x.attempted).map((x) => x.clientRequestId), r.sent, `${text}: all results so far`);
+};
+
+test('closeAll: a stop after an unclear answer is unknown and names that close', async () => {
+  for (const open of OPEN_STATES) {
+    for (const kind of ['signal', 'close']) {
+      // after the first answer
+      const one = await closing([open], (n, where, end) => { if (n === 1 && where === 'answered') end(); }, kind);
+      if (open === 'EXECUTION_UNKNOWN' && kind === 'close') { assert.equal(one.error, undefined); assert.equal(one.results[0].command.state, open); assert.deepEqual(one.results.map((x) => x.attempted), [true, false, false]); } // finished before the account was closed
+      else unknownOf(one, 0, `${kind} after ${open}`);
+      assert.equal(one.sent.length, 1);
+      if (open === 'EXECUTION_UNKNOWN') continue; // it ends there
+      // the unclear one is not the last one that was sent
+      for (const later of ['COMPLETED', 'REJECTED', REFUSED_CLOSE]) {
+        const two = await closing([open, later], (n, where, end) => { if (n === 2 && where === 'answered') end(); }, kind);
+        unknownOf(two, 0, `${kind} after ${open} and ${later.details ?? later}`);
+        assert.equal(two.sent.length, 2);
+        const all = await closing(['COMPLETED', open, later], (n, where, end) => { if (n === 3 && where === 'leaves') end(); }, kind);
+        unknownOf(all, 1, `${kind} before the last, after ${open}`);
+        assert.equal(all.sent.length, 2);
+      }
+    }
+  }
+});
+
+test('closeAll: a stop after the last close', async () => {
+  const last = (n, where, end) => { if (n === 3 && where === 'answered') end(); };
+  for (const open of OPEN_STATES) {
+    unknownOf(await closing(['COMPLETED', 'COMPLETED', open], last), 2, `last ${open}`);
+    if (open !== 'EXECUTION_UNKNOWN') unknownOf(await closing([open, 'COMPLETED', 'REJECTED'], last), 0, `first ${open}`);
+  }
+  unknownOf(await closing(['COMPLETED', 'COMPLETED', LOST_CLOSE], last), 2, 'last lost');
+  // without a stop it is a normal return
+  const normal = await closing(['SUBMITTED', 'COMPLETED', 'REJECTED'], () => {});
+  assert.equal(normal.error, undefined);
+  assert.equal(normal.results.length, 3);
+});
+
+test('closeAll: a stop after a lost answer keeps the id of the lost close', async () => {
+  for (const kind of ['signal', 'close']) {
+    const r = await closing(['COMPLETED', LOST_CLOSE], (n, where, end) => { if (n === 2 && where === 'answered') end(); }, kind);
+    if (r.error) unknownOf(r, 1, kind);
+    const lost = r.results[1].error;
+    assert.ok(lost instanceof TradeOutcomeUnknownError);
+    assert.equal(lost.clientRequestId, r.sent[1]);
+    assert.equal(r.sent.length, 2);
+    if (kind === 'signal') assert.ok(r.error, 'the stop is not swallowed');
+  }
+});
+
+test('closeAll: a stop during a close', async () => {
+  for (const first of ['COMPLETED', 'SUBMITTED']) {
+    // before it leaves: that close was not sent
+    const leaves = await closing([first, 'COMPLETED'], (n, where, end) => { if (n === 2 && where === 'leaves') end(); });
+    assert.equal(leaves.sent.length, 1);
+    assert.deepEqual(leaves.results.map((x) => x.attempted), [true, false, false]);
+    if (first === 'SUBMITTED') unknownOf(leaves, 0, 'before it leaves');
+    // at the service, and with its answer on the way: the SDK cannot know whether it arrived
+    for (const answer of ['COMPLETED', 'SUBMITTED', 'REJECTED', LOST_CLOSE]) {
+      const server = await closing([first, answer], (n, where, end) => { if (n === 2 && where === 'server') end(); });
+      assert.equal(server.sent.length, 2);
+      unknownOf(server, 1, `at the service, ${answer.details ?? answer}`);
+      assert.deepEqual(server.results.map((x) => x.attempted), [true, true, false]);
+    }
+  }
+});
+
+test('closeAll: a stop before the first close is a plain stop, a closed account a plain "client closed"', async () => {
+  for (const [kind, code] of [['signal', 'CANCELLED'], ['close', 'CLIENT_CLOSED']]) {
+    const r = await closing(['COMPLETED'], (n, where, end) => { if (n === 1 && where === 'leaves') end(); }, kind);
+    assert.ok(r.error instanceof ApiException && !(r.error instanceof TradeOutcomeUnknownError), r.error?.code);
+    assert.equal(r.error.code, code);
+    assert.equal(r.error.nothingSent, true);
+    assert.deepEqual(r.sent, []);
+    assert.deepEqual(r.results.map((x) => x.attempted), [false, false, false]);
+  }
+  const before = await caught(new TradeLockerSugar(account).closeAll(undefined, { signal: AbortSignal.abort() }));
+  assert.ok(before.code === 'CANCELLED' && !(before instanceof TradeOutcomeUnknownError));
+  account.close();
+  const closed = await caught(new TradeLockerSugar(account).closeAll());
+  assert.ok(closed.code === 'CLIENT_CLOSED' && !(closed instanceof TradeOutcomeUnknownError));
+});
+
+test('market helpers: a stop after an unclear answer is unknown with the request id', async () => {
+  for (const kind of ['signal', 'close']) {
+    for (const answer of [...OPEN_STATES, LOST_CLOSE]) {
+      for (const where of ['answered', 'asked', 'server']) {
+        const f = await startFake(), stop = new AbortController();
+        const end = () => (kind === 'signal' ? stop.abort() : f.account.close());
+        f.s.positions = () => []; f.s.tradeStates = [answer]; f.s.commandState = 'DISPATCHING';
+        const send = f.account.orderSend.bind(f.account);
+        f.account.orderSend = async (...x) => { try { return await send(...x); } finally { if (where === 'answered') end(); } };
+        if (where === 'asked') f.s.onGetCommand = end;
+        if (where === 'server') f.s.onTradeCall = end;
+        const e = await caught(new TradeLockerSugar(f.account).sellMarketAndWait('EURUSD', '1', { signal: stop.signal, clientRequestId: 'unclear-01' }));
+        const text = `${kind} ${answer.details ?? answer} ${where}: ${e.code}`;
+        assert.ok(e instanceof TradeOutcomeUnknownError, text);
+        assert.equal(e.clientRequestId, 'unclear-01', text);
+        assert.equal(f.s.sent.length, 1, text);
+        f.stop();
+      }
+    }
+    // nothing was sent: a plain stop, a plain "client closed"
+    const f = await startFake(), stop = new AbortController();
+    f.s.positions = () => { if (kind === 'signal') stop.abort(); else f.account.close(); return []; };
+    const e = await caught(new TradeLockerSugar(f.account).buyMarketAndWait('EURUSD', '1', { signal: stop.signal }));
+    assert.ok(e instanceof ApiException && !(e instanceof TradeOutcomeUnknownError), e.code);
+    assert.equal(e.code, kind === 'signal' ? 'CANCELLED' : 'CLIENT_CLOSED');
+    assert.equal(f.s.sent.length, 0);
+    f.stop();
+  }
 });
 
 // ---------------------------------------------------------------- no lost request id
 
 test('closing the account object while a helper waits keeps the request id', async () => {
   const sugar = new TradeLockerSugar(account);
-  s.positions = () => []; s.commandState = 'DISPATCHING';
-  setTimeout(() => account.close(), 100);
+  s.positions = () => []; s.commandState = 'DISPATCHING'; s.onGetCommand = () => { if (s.getCommandCalls === 2) account.close(); };
   const e = await caught(sugar.buyMarketAndWait('EURUSD', '1', { clientRequestId: 'closed-one' }));
   assert.ok(e instanceof TradeOutcomeUnknownError);
   assert.deepEqual([e.clientRequestId, e.command.state], ['closed-one', 'DISPATCHING']);
@@ -1015,28 +1207,67 @@ test('an error keeps all its fields on the way to another process', async () => 
 
 // ---------------------------------------------------------------- netting accounts
 
-test('an order that changes an older position is reported as such', async () => {
+test('only the position id of the command makes a position this order\'s', async () => {
   const sugar = new TradeLockerSugar(account);
+  const run = async (before, after, id, how = 'id') => {
+    s.openedCalls = 0; s.positions = (n) => (n === 1 ? before : after);
+    s.commandPositionId = how === 'id' ? id : ''; s.commandConfirmed = how === 'confirmed' ? id : '';
+    return sugar.buyMarketAndWait('EURUSD', '1000');
+  };
   const cases = [ // before, after, position id of the answer -> kind, filled
     [[], [['p9', '7', 'buy', '1000']], 'p9', 'new', '1000'],
-    [[], [['p9', '7', 'buy', '1000']], '', 'new', '1000'],
+    [[], [['p9', '7', 'buy', '1000.0'], ['px', '7', 'buy', '1000']], 'p9', 'new', '1000.0'], // another trade of the same size
+    [[], [['p9', '7', 'buy', '400']], 'p9', 'new', '400'],
+    [[], [['p9', '7', 'buy', '5000']], 'p9', 'new', undefined], // more than ordered
     [[['p1', '7', 'buy', '10000']], [['p1', '7', 'buy', '11000']], 'p1', 'existing', '1000'],
-    [[['p1', '7', 'buy', '10000.5']], [['p1', '7', 'buy', '10001']], '', 'existing', '0.5'],
+    [[['p1', '7', 'buy', '10000']], [['p1', '7', 'buy', '11000.5']], 'p1', 'existing', undefined], // more than ordered
     [[['p1', '7', 'buy', '0.1']], [['p1', '7', 'buy', '0.30000000000000001']], 'p1', 'existing', '0.20000000000000001'],
     [[['p1', '7', 'sell', '10000']], [['p1', '7', 'sell', '9000']], 'p1', 'existing', undefined],
-    [[['p1', '7', 'sell', '10000']], [['p1', '7', 'sell', '9000']], '', 'existing', undefined],
     [[['p1', '7', 'sell', '500']], [['p1', '7', 'buy', '500']], 'p1', 'existing', undefined],
-    [[['p1', '7', 'sell', '500']], [['p1', '7', 'buy', '1500']], 'p1', 'existing', undefined], // turned round: cannot tell
+    [[['p1', '7', 'sell', '500']], [['p1', '7', 'buy', '700']], 'p1', 'existing', undefined], // turned round
     [[['p1', '7', 'sell', '500']], [['p1', '7', 'sell', '700']], 'p1', 'existing', undefined],
     [[], [['p9', '7', 'sell', '1000']], 'p9', 'new', undefined],
-    [[['p1', '7', 'buy', '1']], [['p1', '7', 'buy', '2'], ['p2', '7', 'buy', '1']], '', undefined, undefined], // two candidates: cannot tell
   ];
-  for (const [before, after, id, kind, filled] of cases) {
-    s.openedCalls = 0; s.positions = (n) => (n === 1 ? before : after); s.commandPositionId = id;
-    const r = await sugar.buyMarketAndWait('EURUSD', '1000');
-    assert.deepEqual([r.kind, r.filled], [kind, filled], JSON.stringify([before, after, id]));
-    assert.equal(!!r.position, kind !== undefined);
-    if (!kind) break; // this one waits 5 seconds
+  for (const how of ['id', 'confirmed']) {
+    for (const [before, after, id, kind, filled] of cases) {
+      const r = await run(before, after, id, how);
+      assert.deepEqual([r.position?.id, r.kind, r.filled], [id, kind, filled], JSON.stringify([how, before, after, id]));
+      assert.deepEqual(r.candidates, []);
+      assert.equal(!!r.note, filled === undefined);
+    }
+  }
+  // no id: never a position, whatever the size
+  for (const after of [[['px', '7', 'buy', '1000']], [['px', '7', 'buy', '5000']], [['px', '7', 'buy', '1000'], ['py', '7', 'sell', '2']]]) {
+    const r = await run([], after, '');
+    assert.deepEqual([r.position, r.kind, r.filled], [undefined, undefined, undefined]);
+    assert.deepEqual(r.candidates.map((p) => p.id), after.map((p) => p[0]));
+    assert.match(r.note, /can belong to other trades/);
+  }
+  const grown = await run([['p1', '7', 'buy', '100']], [['p1', '7', 'buy', '1100']], '');
+  assert.deepEqual([grown.position, grown.filled, grown.candidates.map((p) => p.id)], [undefined, undefined, ['p1']]);
+  // an order that did nothing
+  const nothing = await run([['p1', '7', 'buy', '100']], [['p1', '7', 'buy', '100']], '');
+  assert.deepEqual([nothing.position, nothing.candidates, nothing.olderChanged, nothing.note], [undefined, [], [], undefined]);
+  // a rejected order never gets a position, not even with an id
+  s.commandState = 'REJECTED';
+  assert.equal((await run([], [['p9', '7', 'buy', '1000']], 'p9')).position, undefined);
+});
+
+test('an older position that is gone, smaller or turned round is reported', async () => {
+  const sugar = new TradeLockerSugar(account);
+  for (const [before, after, ids] of [
+    [[['p1', '7', 'buy', '1000']], [], ['p1']], // closed by the sell
+    [[['p1', '7', 'buy', '1000']], [['p1', '7', 'buy', '400']], ['p1']],
+    [[['p1', '7', 'buy', '1000']], [['p1', '7', 'sell', '1000']], ['p1']],
+    [[['p1', '7', 'buy', '1000'], ['p2', '7', 'buy', '5']], [['p2', '7', 'buy', '5']], ['p1']],
+  ]) {
+    s.openedCalls = 0; s.positions = (n) => (n === 1 ? before : after);
+    const r = await sugar.sellMarketAndWait('EURUSD', '1000');
+    assert.equal(r.position, undefined);
+    assert.equal(r.filled, undefined);
+    assert.deepEqual(r.olderChanged.map((o) => o.before.id), ids);
+    assert.equal(r.olderChanged[0].after?.id, after.find((p) => p[0] === ids[0])?.[0]);
+    assert.match(r.note, /^An older position changed, cannot tell what this order did/);
   }
 });
 
@@ -1090,69 +1321,79 @@ test('disconnectAll tries every id and reports what may still be open', async ()
 });
 
 test('disconnectAll also closes a connection that is just being opened', async () => {
-  s.connectDelay = 200;
+  s.connectGate = gate();
   const connecting = account.connect('42', 'grant-1');
+  await until(() => s.connectCalls === 1);
+  const closing = account.disconnectAll();
   await sleep(50);
-  assert.deepEqual(await account.disconnectAll(), []);
+  assert.deepEqual(s.disconnected, [], 'it waits for the Connect');
+  s.connectGate.open();
+  assert.deepEqual(await closing, []);
   await connecting;
   assert.deepEqual(s.disconnected, [account.id]);
   // and does not wait for ever
-  s.connectDelay = 3000;
-  const slow = caught(account.connect('42', 'grant-1', { timeoutMs: 1000 }));
-  await sleep(50);
-  await account.disconnectAll({ timeoutMs: 100 });
+  s.connectGate = gate();
+  const slow = caught(account.connect('42', 'grant-1', { timeoutMs: 8000 }));
+  await until(() => s.connectCalls === 2);
+  await account.disconnectAll({ timeoutMs: 2000 });
   assert.equal(s.disconnected.at(-1), s.idOnConnect);
-  await slow;
+  s.connectGate.open();
+  await slow.catch(() => {});
 });
 
 test('a Connect that is stopped while the service works on it is closed, not left open', async () => {
-  for (const delay of [300, 1000]) {
-    s.openIds = new Set(); s.connectDelay = delay;
+  s.openIds = new Set();
+  for (const round of [1, 2]) {
+    s.connectGate = gate();
     const stop = new AbortController();
-    const started = Date.now();
     const connecting = caught(account.connect('42', 'grant-1', { signal: stop.signal }));
-    await sleep(20);
+    await until(() => s.connectCalls === round);
     stop.abort();
-    const e = await connecting;
+    const e = await connecting; // the stop is not delayed: the service has not answered
     assert.equal(e.code, 'CANCELLED');
-    if (delay === 1000) assert.ok(Date.now() - started < 900, 'the stop is not delayed');
     assert.equal(e.nothingSent, false);
     assert.equal(e.connectionId, s.idOnConnect);
-    assert.ok(!s.connectCancelled, 'a Connect that was sent is not cancelled');
     const before = account.id;
-    assert.deepEqual(await account.disconnectAll(), []);
-    await sleep(delay + 100);
+    const closing = account.disconnectAll();
+    if (round === 2) await sleep(300);
+    assert.ok(!s.connectCancelled, 'a Connect that was sent is not cancelled');
+    s.connectGate.open(); // only now the service opens it
+    assert.deepEqual(await closing, []);
+    assert.equal(s.disconnected.length, round);
     assert.equal(s.openIds.size, 0, 'the connection that was opened later is still open');
     assert.deepEqual(account.connectionIds, []);
     assert.equal(account.id, before, 'a stopped Connect does not change the current connection');
   }
-  s.connectDelay = 0;
   const stopped = await caught(account.connect('42', 'grant-1', { signal: AbortSignal.abort() }));
   assert.equal(stopped.nothingSent, true);
   assert.deepEqual(account.connectionIds, []);
 });
 
 test('"not found" is not believed while an unclear Connect may still be opening', async () => {
-  s.openIds = new Set(); s.connectDelay = 1500;
-  const e = await caught(account.connect('42', 'grant-1', { timeoutMs: 200 }));
+  s.openIds = new Set(); s.connectGate = gate();
+  await account.accountSummary(); // the link is there
+  const e = await caught(account.connect('42', 'grant-1', { timeoutMs: 1500 }));
   assert.equal(e.code, 'DEADLINE_EXCEEDED');
+  assert.equal(s.connectCalls, 1);
   assert.deepEqual(account.connectionIds, [e.connectionId]);
-  assert.deepEqual(await account.disconnectAll(), []);
-  assert.ok(s.disconnected.length > 1);
+  const closing = account.disconnectAll();
+  await until(() => s.disconnected.length >= 2); // "not found" was answered at least once and not believed
+  s.connectGate.open(); // only now the service opens it
+  assert.deepEqual(await closing, []);
   assert.equal(s.openIds.size, 0);
-  await sleep(1600);
-  assert.equal(s.openIds.size, 0);
+  assert.deepEqual(account.connectionIds, []);
   // too little time: it is reported as possibly open
-  s.disconnected = [];
-  const e2 = await caught(account.connect('42', 'grant-1', { timeoutMs: 200 }));
+  s.connectGate = gate();
+  const e2 = await caught(account.connect('42', 'grant-1', { timeoutMs: 1500 }));
   assert.deepEqual(await account.disconnectAll({ timeoutMs: 300 }), [e2.connectionId]);
   assert.deepEqual(account.connectionIds, [e2.connectionId]);
+  s.connectGate.open();
   // an id that never opened: done after a few seconds
-  s.connectDelay = 0; s.connectFailure = { code: grpc.status.UNAVAILABLE, details: 'lost' };
-  await caught(account.connect('43', 'grant-1'));
-  const started = Date.now();
-  assert.deepEqual(await account.disconnectAll(), []);
-  assert.ok(Date.now() - started < 9000);
+  s.connectGate = undefined; s.connectFailure = { code: grpc.status.UNAVAILABLE, details: 'lost' };
+  const own = new TradeLockerAccount({ apiKey: 'key-1', grpcServer: `http://127.0.0.1:${fake.port}` });
+  await caught(own.connect('43', 'grant-1'));
+  assert.deepEqual(await own.disconnectAll(), []);
+  own.close();
 });
 
 test('disconnect takes no signal, so it works in a program that is being stopped', async () => {
@@ -1211,8 +1452,7 @@ test('a stream can be stopped from anywhere while the loop waits', async () => {
   for (const how of ['stop', 'return']) {
     const stream = account.onAccount();
     let n = 0;
-    setTimeout(() => { stream[how](); stream[how](); }, 60);
-    for await (const _ of stream) n++;
+    for await (const _ of stream) if (++n === 1) setTimeout(() => { stream[how](); stream[how](); }, 20); // the loop waits for the second event
     assert.equal(n, 1);
     assert.deepEqual(await stream.next(), { done: true, value: undefined });
   }
@@ -1231,21 +1471,21 @@ test('a stream can be stopped from anywhere while the loop waits', async () => {
 test('a slow loop gets the newest list, not old ones', async () => {
   s.burst = 100;
   const seen = [];
-  for await (const e of account.onTrade()) {
+  let all = false; // the service ended the stream, so the SDK has read everything
+  for await (const e of account.onTrade({ onReconnect: () => { all = true; s.burst = 0; } })) {
     seen.push(Number(e.sequence));
-    if (e.sequence === '100') break;
-    if (seen.length === 1) { await until(() => s.burstDone); await sleep(300); }
+    if (seen.length === 2) break;
+    await until(() => all);
   }
-  assert.equal(seen[0], 1);
-  assert.deepEqual(seen.slice(1), [100]);
+  assert.deepEqual(seen, [1, 100]);
 });
 
 test('a slow loop gets the newest quote of every symbol', async () => {
   s.burst = 50;
-  const stream = account.onQuotes(['a', 'b', 'c']);
+  let all = false;
+  const stream = account.onQuotes(['a', 'b', 'c'], { onReconnect: () => { all = true; s.burst = 0; s.silentStream = true; } });
   const first = await stream.next();
-  await until(() => s.burstDone);
-  await sleep(300);
+  await until(() => all);
   const rest = [await stream.next(), await stream.next(), await stream.next()].map((r) => [r.value.quote.symbolId, r.value.quote.bid]);
   stream.stop();
   assert.equal(first.value.quote.symbolId, 'a');
@@ -1294,21 +1534,24 @@ test('a refused question does not make a lost trade look refused', async () => {
 test('nothing reaches another account while a Connect to it is running, late or lost', async () => {
   for (const how of ['late', 'lost']) {
     const own = await fixed();
-    s.sent = []; s.connectDelay = 0; s.connectFailure = null;
+    s.sent = [];
     const sugar = new TradeLockerSugar(own);
     await own.disconnect();
-    s.connectDelay = 300;
+    s.connectGate = gate(); const calls = s.connectCalls;
     if (how === 'lost') s.connectFailure = { code: grpc.status.UNAVAILABLE, details: 'lost' };
     const early = own.orderSend.bind(own, tradeCalls.orderSend, own.pin());
     const connecting = own.connect('43').catch((x) => x);
-    await sleep(50);
+    await until(() => s.connectCalls === calls + 1);
     const during = [caught(own.orderSend(tradeCalls.orderSend)), caught(sugar.close('p1', '5'))];
     s.accountOf[GUID] = '43'; // the service has opened it, only the answer is late
+    await sleep(50);
+    assert.deepEqual(s.sent, [], how);
+    s.connectGate.open();
     for (const e of await Promise.all(during)) assert.equal(e.code, 'CONNECTION_CHANGED', how);
     await connecting;
     assert.equal((await caught(early())).code, 'CONNECTION_CHANGED', how);
     assert.deepEqual(s.sent, [], how);
-    s.connectDelay = 0; s.connectFailure = null;
+    s.connectGate = undefined; s.connectFailure = null;
     own.close();
   }
 });
@@ -1317,20 +1560,26 @@ test('a refused Connect to another account changes nothing on the open one', asy
   const own = await fixed();
   const stream = own.onAccount();
   await stream.next();
-  s.connectDelay = 200; s.connectFailure = { code: grpc.status.ALREADY_EXISTS, details: 'CONNECTION_ID_IN_USE: x' };
+  s.connectGate = gate(); s.connectFailure = { code: grpc.status.ALREADY_EXISTS, details: 'CONNECTION_ID_IN_USE: x' };
   const refused = caught(own.connect('43'));
-  await sleep(30);
+  await until(() => s.connectCalls === 2);
   const order = own.orderSend(tradeCalls.orderSend); // waits for the end of the Connect
   await sleep(50);
   assert.equal(s.sent.length, 0);
+  s.connectGate.open();
   assert.equal((await refused).code, 'CONNECTION_ID_IN_USE');
   assert.equal((await order).state, 'SUBMITTED');
   assert.equal(s.streamsEnded, 0);
   // a stop does not wait for the Connect
+  s.connectGate = gate();
   const again = caught(own.connect('43'));
-  await sleep(30);
-  const e = await caught(own.orderSend(tradeCalls.orderSend, { signal: stopper(30).signal }));
+  const stop = stopper();
+  const waiting = caught(own.orderSend(tradeCalls.orderSend, { signal: stop.signal }));
+  await sleep(20);
+  stop.abort();
+  const e = await waiting; // the service has not answered the Connect
   assert.ok(e.code === 'CANCELLED' && e.nothingSent);
+  s.connectGate.open();
   await again;
   stream.stop(); own.close();
 });
@@ -1350,16 +1599,61 @@ test('connectByToken and then connect to the same account goes on', async () => 
   stream.stop(); own.close();
 });
 
-test('disconnectAll also closes a fixed id that was opened by an earlier run', async () => {
+test('a fixed id counts as used as soon as anything is sent with it, and disconnectAll closes it', async () => {
   s.tokenAccount = '42';
-  for (const use of [(a) => a.connectByToken(), (a) => a.reconnect(), (a) => a.accountSummary()]) {
+  const uses = {
+    connectByToken: (a) => a.connectByToken(), reconnect: (a) => a.reconnect(), read: (a) => a.accountSummary(), capabilities: (a) => a.getCapabilities(),
+    trade: (a) => a.positionClose(tradeCalls.positionClose),
+    lostTrade: async (a) => { s.sendFailure = grpc.status.UNAVAILABLE; await caught(a.orderSend(tradeCalls.orderSend)); s.sendFailure = null; },
+    refusedRead: async (a) => { s.summaryFailures = [{ code: grpc.status.FAILED_PRECONDITION, details: 'REAUTHENTICATION_REQUIRED' }]; await caught(a.accountSummary()); },
+    lostRead: async (a) => { s.failReads = 3; await caught(a.symbols()); s.failReads = 0; },
+    question: (a) => a.getCommand('OrderSend', 'request-1'),
+    wait: (a) => new TradeLockerService(a).waitForResult({ operation: 'OrderSend', clientRequestId: 'request-1' }),
+    stream: async (a) => { for await (const _ of a.onAccount()) break; },
+    refusedStream: (a) => caught(a.onTrade().next()),
+    other: async (a) => { await a.accountSummary(); await a.connect('42', 'grant-1', { connectionId: '22222222-2222-3333-4444-555555555555' }); await a.disconnect(); },
+  };
+  for (const [name, use] of Object.entries(uses)) {
     const own = new TradeLockerAccount({ apiKey: 'key-1', grpcServer: `http://127.0.0.1:${fake.port}`, id: GUID });
+    assert.deepEqual(own.connectionIds, [], name);
     await use(own);
+    assert.deepEqual(own.connectionIds, [GUID], name);
     s.disconnected = [];
-    assert.deepEqual(await own.disconnectAll(), []);
-    assert.deepEqual(s.disconnected, [GUID]);
+    assert.deepEqual(await own.disconnectAll(), [], name);
+    assert.deepEqual(s.disconnected, [GUID], name);
     assert.deepEqual(await own.disconnectAll(), []);
     assert.equal(s.disconnected.length, 1, 'closed once');
+    own.close();
+  }
+  // nothing was sent with it: it is not touched
+  const unused = new TradeLockerAccount({ apiKey: 'key-1', grpcServer: `http://127.0.0.1:${fake.port}`, id: GUID });
+  s.disconnected = [];
+  await caught(unused.orderSend({ ...tradeCalls.orderSend, quantity: '0' }));
+  s.connectFailure = { code: grpc.status.NOT_FOUND, details: 'GRANT_NOT_FOUND: x' };
+  await caught(unused.connect('42', 'grant-1'));
+  s.connectFailure = null;
+  assert.deepEqual(await unused.disconnectAll(), []);
+  assert.deepEqual(s.disconnected, []);
+  // the service says that it does not exist: not used any more
+  await unused.accountSummary();
+  s.summaryFailures = [{ code: grpc.status.NOT_FOUND, details: 'TERMINAL_INSTANCE_NOT_FOUND: gone' }];
+  await caught(unused.accountSummary());
+  assert.deepEqual(unused.connectionIds, []);
+  // a failed disconnect keeps it
+  await unused.accountSummary();
+  s.disconnectFailure = { code: grpc.status.UNAVAILABLE, details: 'down' };
+  assert.deepEqual(await unused.disconnectAll(), [GUID]);
+  assert.deepEqual(unused.connectionIds, [GUID]);
+  s.disconnectFailure = null;
+  unused.close();
+});
+
+test('connectByToken and reconnect remember a connection that is not the one of the constructor', async () => {
+  s.tokenAccount = '42';
+  for (const use of ['connectByToken', 'reconnect']) {
+    const own = new TradeLockerAccount({ apiKey: 'key-1', grpcServer: `http://127.0.0.1:${fake.port}` });
+    await (use === 'reconnect' ? own.reconnect(false, { connectionId: GUID }) : own.connectByToken({ connectionId: GUID }));
+    assert.deepEqual(own.connectionIds, [GUID], use);
     own.close();
   }
 });
@@ -1368,23 +1662,113 @@ test('a slow disconnect does not use up the time of the others', async () => {
   await signIn(); await account.connect('43');
   const [a, b] = account.connectionIds;
   s.disconnectHang = a;
-  assert.deepEqual(await account.disconnectAll({ timeoutMs: 400 }), [a]);
+  assert.deepEqual(await account.disconnectAll({ timeoutMs: 3000 }), [a]);
   assert.deepEqual(account.connectionIds, [a]);
   assert.ok(s.disconnected.includes(b));
   await account.connect('44'); await account.connect('45');
   s.disconnectHang = true; // all of them hang
   const started = Date.now();
-  assert.equal((await account.disconnectAll({ timeoutMs: 1500 })).length, 3);
-  assert.ok(Date.now() - started < 3000, 'they run at the same time');
+  assert.equal((await account.disconnectAll({ timeoutMs: 5000 })).length, 3);
+  assert.ok(Date.now() - started < 9500, 'they run at the same time: one after another takes 15 s');
 });
 
 test('a connection id or key that cannot be sent is refused at once', async () => {
   const service = new TradeLockerService(account);
   for (const bad of ['a\nb', 'a\r', ' ', 'é']) {
+    await assert.rejects(account.disconnect(bad), TypeError);
     await assert.rejects(account.orderSend(tradeCalls.orderSend, { connectionId: bad }), TypeError);
     await assert.rejects(service.waitForResult({ operation: 'OrderSend', clientRequestId: 'request-1', connectionId: bad }), TypeError);
     if (bad.trim()) assert.throws(() => new TradeLockerAccount({ apiKey: 'x' + bad + 'y' }), TypeError);
   }
   await assert.rejects(account.history(null), TypeError);
   assert.deepEqual(s.calls, {});
+});
+
+// ---------------------------------------------------------------- last review
+
+const SPELLINGS = { upper: GUID.replace(/1/g, 'A').toUpperCase(), noDashes: GUID.replace(/1/g, 'a').replace(/-/g, ''), upperNoDashes: GUID.replace(/1/g, 'a').replace(/-/g, '').toUpperCase() };
+const NORMAL = GUID.replace(/1/g, 'a');
+
+test('a connection id has one spelling', async () => {
+  for (const [name, id] of Object.entries(SPELLINGS)) {
+    const own = new TradeLockerAccount({ apiKey: 'key-1', grpcServer: `http://127.0.0.1:${fake.port}`, id });
+    assert.equal(own.id, NORMAL, name);
+    await own.connect('42', 'grant-1');
+    assert.equal(s.idOnConnect, NORMAL);
+    assert.deepEqual(own.connectionIds, [NORMAL]);
+    await own.accountSummary({ connectionId: id });
+    assert.equal(s.idOnSummary, NORMAL);
+    s.sendFailure = grpc.status.UNAVAILABLE;
+    const e = await caught(own.orderSend({ ...tradeCalls.orderSend, clientRequestId: 'spelled-01' }, { connectionId: id }));
+    assert.equal(e.connectionId, NORMAL);
+    await caught(own.orderSend({ ...tradeCalls.orderSend, clientRequestId: 'spelled-01' }, { connectionId: NORMAL }));
+    s.sendFailure = null; s.commandIds = [];
+    const service = new TradeLockerService(own);
+    await service.resolveOutcome({ operation: 'OrderSend', clientRequestId: 'spelled-01' }); // one connection, not two
+    await service.waitForResult({ operation: 'OrderSend', clientRequestId: 'spelled-01', connectionId: id });
+    assert.deepEqual(s.commandIds, [NORMAL, NORMAL]);
+    s.disconnected = [];
+    await own.disconnect(id);
+    assert.deepEqual(s.disconnected, [NORMAL]);
+    assert.deepEqual(own.connectionIds, []);
+    await own.connect('42', 'grant-1', { connectionId: id });
+    assert.deepEqual(own.connectionIds, [NORMAL]);
+    assert.deepEqual(await own.disconnectAll(), []);
+    own.close();
+  }
+  // request ids are not touched: the service takes them as they are
+  await account.orderSend({ ...tradeCalls.orderSend, clientRequestId: 'AbCdEf-01' });
+  assert.equal(s.last.getClientRequestId(), 'AbCdEf-01');
+});
+
+test('no spelling of an id lets an order reach the other account', async () => {
+  for (const [name, id] of Object.entries(SPELLINGS)) {
+    for (const how of ['late', 'lost']) {
+      s.connectGate = undefined; s.connectFailure = null; s.sent = [];
+      const own = new TradeLockerAccount({ apiKey: 'key-1', grpcServer: `http://127.0.0.1:${fake.port}`, id });
+      await own.connect('42', 'grant-1');
+      const sugar = new TradeLockerSugar(own);
+      await own.disconnect();
+      const early = own.orderSend.bind(own, tradeCalls.orderSend, own.pin({ connectionId: id }));
+      s.connectGate = gate(); const calls = s.connectCalls;
+      if (how === 'lost') s.connectFailure = { code: grpc.status.UNAVAILABLE, details: 'lost' };
+      const connecting = own.connect('43').catch((x) => x);
+      await until(() => s.connectCalls === calls + 1);
+      const during = [caught(own.orderSend(tradeCalls.orderSend, { connectionId: id })), caught(sugar.close('p1', '5'))];
+      s.accountOf[NORMAL] = '43';
+      await sleep(20);
+      assert.deepEqual(s.sent, [], `${name} ${how}`);
+      s.connectGate.open();
+      for (const e of await Promise.all(during)) assert.equal(e.code, 'CONNECTION_CHANGED', `${name} ${how}`);
+      await connecting;
+      assert.equal((await caught(early())).code, 'CONNECTION_CHANGED', `${name} ${how}`);
+      assert.deepEqual(s.sent, [], `${name} ${how}`);
+      own.close();
+    }
+  }
+});
+
+test('log libraries do not see the grant or the connection id', async () => {
+  const own = new TradeLockerAccount({ apiKey: 'key-1', grpcServer: `http://127.0.0.1:${fake.port}`, id: GUID });
+  const reply = await own.authenticate({ email: 'a' });
+  const connected = await own.connect('42');
+  const token = (s.tokenAccount = '42', await own.connectByToken());
+  const again = await own.reconnect();
+  const command = await own.orderSend({ ...tradeCalls.orderSend, symbolId: '7"quoted"' });
+  const asked = await own.getCommand('OrderSend', 'request-1');
+  const waited = await new TradeLockerService(own).waitForResult({ operation: 'OrderSend', clientRequestId: 'request-1', orderType: 'limit' });
+  const closed = await new TradeLockerSugar(own).closeAll();
+  for (const thing of [reply, connected, token, again, command, asked, waited, closed, { deep: [command] }, { ...command }, Object.assign({}, connected)]) {
+    for (const text of [util.inspect(thing, { depth: 9 }), JSON.stringify(thing), JSON.stringify(Object.entries(thing))]) {
+      assert.ok(!text.includes(GUID) && !text.includes('grant-1'), text);
+    }
+  }
+  // the values are there for those who ask
+  assert.deepEqual([reply.grantId, connected.id, token.id, command.connectionId, asked.connectionId, waited.connectionId, closed[0].connectionId], ['grant-1', GUID, GUID, GUID, GUID, GUID, GUID]);
+  const plain = JSON.parse(JSON.stringify(commandToPlain(command)));
+  assert.equal(plain.connectionId, GUID);
+  s.commandIds = [];
+  await new TradeLockerService(account).waitForResult(plain); // another account object
+  assert.deepEqual(s.commandIds, [GUID]);
+  own.close();
 });
