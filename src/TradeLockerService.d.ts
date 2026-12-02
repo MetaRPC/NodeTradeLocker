@@ -1,0 +1,105 @@
+import { TradeOutcomeUnknownError } from './errors';
+import type { CallOptions, TradeLockerAccount } from './TradeLockerAccount';
+import type { BarsReply, Command, HistoryReply, Instrument, OrderType, Period, Position, Side } from './messages';
+/** An order by symbol name. Quantities and prices are decimal strings; the quantity is in UNITS, not lots. */
+export interface OrderRequest {
+    /** Symbol name (for example EURUSD) or id. */
+    symbol: string;
+    side: Side;
+    type: OrderType;
+    quantity: string;
+    /** Required for limit and stop orders. */
+    price?: string;
+    stopLoss?: string;
+    takeProfit?: string;
+    /** 8 to 100 characters of A-Z a-z 0-9 _ -. Generated when left out. */
+    clientRequestId?: string;
+}
+/** A command to ask about: a Command, or the operation and request id. */
+export interface CommandRef {
+    operation: string;
+    clientRequestId: string;
+    /** The connection the trade was sent on. Default: the current connection. */
+    connectionId?: string;
+    /** Set it to `limit` or `stop` for a pending order: such an order stays SUBMITTED while it rests. */
+    orderType?: OrderType;
+}
+export interface WaitOptions {
+    signal?: AbortSignal;
+    /** How long to ask, in milliseconds. Default 45000. */
+    timeoutMs?: number;
+}
+export interface ResolveOptions extends WaitOptions {
+    /** How long "no record" must last before it is believed, in milliseconds. Default 4000. */
+    noRecordMs?: number;
+}
+/** What `marketAndWait` found. */
+export interface MarketResult {
+    /** The last known state. COMPLETED means "processing finished", not "fully filled". */
+    command: Command;
+    /** The position that was opened (or added to), with its real size in `quantity`. Undefined: no position was found. */
+    position?: Position;
+    /** Set when the result or the positions could not be read after the trade. Then a position may be open. */
+    positionsError?: unknown;
+}
+/** A time: milliseconds since 1970 as string or bigint, or a Date. */
+export type Time = string | bigint | Date;
+export declare class TradeLockerService {
+    readonly account: TradeLockerAccount;
+    private readonly lists;
+    constructor(account: TradeLockerAccount);
+    /** The options with the connection id of this moment. */
+    pin<T extends CallOptions>(options: T | undefined): T & {
+        connectionId: string;
+    };
+    /** Account balance, or undefined when not available. */
+    balance(options?: CallOptions): Promise<string | undefined>;
+    /** Account equity, or undefined when not available. */
+    equity(options?: CallOptions): Promise<string | undefined>;
+    /**
+     * Finds an instrument by name (for example EURUSD) or id. The list is kept per connection. A name in exact case wins, then a name that is
+     * unique without regard to case, then an id. Several matches throw SYMBOL_AMBIGUOUS.
+     */
+    symbol(nameOrId: string, options?: CallOptions): Promise<Instrument>;
+    /** Finds an instrument by its id only. */
+    symbolById(id: string, options?: CallOptions): Promise<Instrument>;
+    private lookup;
+    private loadSymbols;
+    /** Bid and ask of a symbol. */
+    quote(symbol: string, options?: CallOptions): Promise<{
+        bid?: string;
+        ask?: string;
+    }>;
+    /** Open positions, all or of one symbol. */
+    positions(symbol?: string, options?: CallOptions): Promise<Position[]>;
+    /** Deals of a range of at most 31 days, up to `limit` (1 to 1000, default 1000). When `hasMore` is true ask again for a smaller range. */
+    history(from: Time, to: Time, limit?: number, options?: CallOptions): Promise<HistoryReply>;
+    /** Bars of a range of at most 31 days, up to `limit` (1 to 1000, default 1000). When `hasMore` is true ask again for a smaller range. */
+    bars(symbol: string, period: Period, from: Time, to: Time, limit?: number, options?: CallOptions): Promise<BarsReply>;
+    /** Places an order. `quantity` is in UNITS. Sent exactly once, on the connection of this moment. */
+    order(order: OrderRequest, options?: CallOptions): Promise<Command>;
+    /**
+     * Waits for the result of a trade. It only reads; it never sends a trade. It asks on the connection the trade was sent on, also through short
+     * outages, until the state is COMPLETED, REJECTED or EXPIRED_BEFORE_DISPATCH, or until the time is over. Then it returns the last known
+     * command, whose state may still be open: that is neither success nor failure. A resting limit or stop order stays SUBMITTED and is
+     * returned as soon as its order id is known.
+     */
+    waitForResult(command: Command | CommandRef, options?: WaitOptions): Promise<Command>;
+    /**
+     * Asks what became of a trade whose answer was lost, or of a command that is not final. It only reads; it never sends the trade again, and it
+     * asks on the connection the trade was sent on. Returns undefined when the service has no record of it there. That alone does not prove that
+     * nothing happened: check your positions. When the service cannot be reached in time it throws the original TradeOutcomeUnknownError again.
+     */
+    resolveOutcome(lost: TradeOutcomeUnknownError | Command | CommandRef, options?: ResolveOptions): Promise<Command | undefined>;
+    private ref;
+    private poll;
+    /**
+     * Buys or sells at market, waits for the result and looks for the position: by the position id of the command, else by comparing the positions
+     * before and after. No position found means: nothing was filled, or it is not visible yet. Sent exactly once.
+     * When the answer is lost it asks what happened; only when that stays unknown it throws TradeOutcomeUnknownError.
+     */
+    marketAndWait(side: Side, symbol: string, quantity: string, options?: CallOptions & {
+        clientRequestId?: string;
+        waitMs?: number;
+    }): Promise<MarketResult>;
+}

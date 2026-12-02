@@ -1,0 +1,44 @@
+{
+  "name": "@metarpc/nodetradelocker",
+  "version": "0.1.0",
+  "description": "Node.js & TypeScript SDK for the MetaRPC TradeLocker API: accounts, quotes, history, streaming and trading over gRPC",
+  "main": "src/index.js",
+  "types": "src/index.d.ts",
+  "files": [
+    "src/*.js",
+    "src/*.d.ts",
+    "package/*.js",
+    "proto/tradelocker.proto"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "node --test tests/*.test.js",
+    "example": "node examples/quickstart.js",
+    "generate": "npx --yes --package=grpc-tools@1.13.1 grpc_tools_node_protoc -I proto --js_out=import_style=commonjs,binary:package --grpc_out=grpc_js:package proto/tradelocker.proto"
+  },
+  "keywords": [
+    "tradelocker",
+    "trading",
+    "algorithmic-trading",
+    "forex",
+    "grpc",
+    "metarpc"
+  ],
+  "author": "MetaRPC",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MetaRPC/NodeTradeLocker.git"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "^1.14.7",
+    "google-protobuf": "^3.21.4"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "typescript": "^5.0.0"
+  }
+}
