@@ -1,3 +1,4 @@
+import type { CloseResult } from './errors';
 import { TradeLockerAccount } from './TradeLockerAccount';
 import type { CallOptions } from './TradeLockerAccount';
 import { TradeLockerService } from './TradeLockerService';
@@ -15,24 +16,11 @@ export interface MarketWaitOptions extends TradeOptions {
     /** How long to wait for the result, in milliseconds. Default 45000. */
     waitMs?: number;
 }
-/** What became of one position in `closeAll`. */
-export interface CloseResult {
-    positionId: string;
-    /** The id of the close. Use it with `getCommand('PositionClose', clientRequestId)`. */
-    clientRequestId: string;
-    /** The connection the close belongs to. */
-    connectionId: string;
-    /** False: nothing was sent for this position, because an earlier close had an unknown outcome. */
-    attempted: boolean;
-    /** The answer. Check its `state`: REJECTED means that the position is still open. */
-    command?: Command;
-    /** The error. A TradeOutcomeUnknownError means that the position may or may not be closed. */
-    error?: unknown;
-}
 export declare class TradeLockerSugar {
     /** The service below. */
     readonly service: TradeLockerService;
     constructor(serviceOrAccount: TradeLockerService | TradeLockerAccount);
+    toJSON(): unknown;
     /** Buys at market. */
     buyMarket(symbol: string, units: string, options?: TradeOptions): Promise<Command>;
     /** Sells at market. */
@@ -53,12 +41,18 @@ export declare class TradeLockerSugar {
     protect(positionId: string, options: PendingOptions): Promise<Command>;
     /** Removes the stop loss and the take profit of a position, or only one of them: `clearProtection(id, true, false)` removes the stop loss. */
     clearProtection(positionId: string, stopLoss?: boolean, takeProfit?: boolean, options?: TradeOptions): Promise<Command>;
-    /** Closes a position, or part of it when `units` is given. Without `units` it first reads the size of the position and then closes all of it. */
-    close(positionId: string, units?: string, options?: TradeOptions): Promise<Command>;
     /**
-     * Closes every open position (of one symbol when given), one after another, and returns one result per position. It stops sending after an
-     * unknown outcome (a lost answer or the state EXECUTION_UNKNOWN); the rest is reported with `attempted: false`. It sends at most one close per
-     * position and does not throw once the positions are known: look at `command.state` and `error` of every result.
+     * Closes a position, or part of it when `units` is given. `close(id)` (or `close(id, 'all')`) first reads the size of the position and then closes
+     * ALL of it, on a netting account also units that were there before your order. An undefined `units` is refused, so that an unknown size can
+     * never mean "everything".
+     */
+    close(positionId: string, units?: string | 'all', options?: TradeOptions): Promise<Command>;
+    /**
+     * Closes every open position (of one symbol when given), one after another, and returns one result per position. It sends at most one close per
+     * position. It stops sending after an unknown outcome (a lost answer or the state EXECUTION_UNKNOWN); the rest is reported with
+     * `attempted: false`. Look at `command.state` and `error` of every result: an error does not throw.
+     * Only when you stop it (signal, `close()` of the account) it throws, with the results so far in `results` of the error: TradeOutcomeUnknownError
+     * when a close was sent, else an ApiException.
      */
     closeAll(symbol?: string, options?: CallOptions): Promise<CloseResult[]>;
     private market;

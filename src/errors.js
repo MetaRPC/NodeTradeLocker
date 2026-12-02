@@ -34,7 +34,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.TradeOutcomeUnknownError = exports.ApiException = void 0;
+exports.TradeOutcomeUnknownError = exports.ApiException = exports.masked = void 0;
 exports.tagged = tagged;
 const grpc = __importStar(require("@grpc/grpc-js"));
 /** Statuses a service uses to refuse a call. The gRPC library itself makes up PERMISSION_DENIED and UNAUTHENTICATED too, see MADE_UP. */
@@ -46,7 +46,14 @@ const REFUSALS = [
 const REFUSALS_WITH_REASON = [...REFUSALS, grpc.status.RESOURCE_EXHAUSTED, grpc.status.UNIMPLEMENTED, grpc.status.ABORTED];
 /** Texts grpc-js writes itself when no gRPC status arrived. */
 const MADE_UP = /^(Received HTTP status code \d|Received RST_STREAM with code |Protocol not secure enough$|Bandwidth exhausted or memory limit exceeded$|Stream refused by server$|Connection dropped$|Call cancelled$|No message received$|Too many responses received$)/;
-/** The service refused the call, or the call failed. */
+/** Sets a property that printing and JSON do not show. */
+function hide(target, name, value) {
+    Object.defineProperty(target, name, { value, writable: true, configurable: true, enumerable: false });
+}
+/** A connection id shortened for messages. */
+const masked = (id) => (id ? id.slice(0, 8) + '...' : '(none)');
+exports.masked = masked;
+/** The service refused the call, or the call failed. Printing it never shows a connection id in full. */
 class ApiException extends Error {
     /** Stable reason, for example TERMINAL_INSTANCE_NOT_FOUND, or the gRPC status name. */
     code;
@@ -54,10 +61,22 @@ class ApiException extends Error {
     statusCode;
     /** True when the service itself gave a REASON token. */
     hasReason;
+    /** True when the SDK stopped before anything was sent. */
+    nothingSent = false;
     /** The request id of the trading call that failed. */
     clientRequestId;
-    /** The connection the call was made on. After a failed `connect`: the id that was tried. */
-    connectionId;
+    /** The connection the call was made on. After a failed `connect`: the id that was tried. Not shown when the error is printed. */
+    get connectionId() { return this.#connectionId; }
+    set connectionId(id) { this.#connectionId = id; }
+    /** The last known command, when a wait was stopped. Not shown when the error is printed. */
+    get command() { return this.#command; }
+    set command(command) { this.#command = command; }
+    /** The results so far, when `closeAll` was stopped. Not shown when the error is printed. */
+    get results() { return this.#results; }
+    set results(results) { this.#results = results; }
+    #connectionId;
+    #command;
+    #results;
     constructor(code, message, statusCode, cause, hasReason = false) {
         super(message, cause === undefined ? undefined : { cause });
         this.name = 'ApiException';
@@ -86,6 +105,12 @@ class ApiException extends Error {
     static reason(detail) {
         return /^([A-Z0-9_]{3,})(?::|$)/.exec(detail)?.[1];
     }
+    /** An error of the SDK itself before anything was sent. */
+    static notSent(code, text, statusCode = grpc.status.FAILED_PRECONDITION) {
+        const e = new ApiException(code, `${code}: ${text}`, statusCode, undefined, true);
+        e.nothingSent = true;
+        return e;
+    }
     /**
      * True when the service really refused the call. Everything else (lost connections, timeouts, resets, proxy pages, texts made up by the gRPC
      * library) leaves open what happened to a trade.
@@ -95,10 +120,37 @@ class ApiException extends Error {
             return REFUSALS_WITH_REASON.includes(this.statusCode);
         return REFUSALS.includes(this.statusCode) && !MADE_UP.test(this.message);
     }
+    /**
+     * All fields as a plain object, for another process, a worker or a file. It holds the connection id in full. `ApiException.fromPlain` builds the
+     * error again. `resolveOutcome` also takes the plain object itself.
+     */
+    toPlain() { return this.plain(true); }
+    plain(withResults) {
+        const e = this;
+        // closeAll puts an error into its own results: there it is written without them
+        const results = !withResults ? undefined : this.results?.map((r) => ({ ...r, error: r.error instanceof ApiException ? r.error.plain(false) : r.error && { name: r.error.name, message: r.error.message } }));
+        return JSON.parse(JSON.stringify({
+            name: this.name, message: this.message, code: this.code, statusCode: this.statusCode, hasReason: this.hasReason, nothingSent: this.nothingSent,
+            clientRequestId: this.clientRequestId, connectionId: this.connectionId, operation: e.operation, orderType: e.orderType, command: this.command, results,
+        }));
+    }
+    /** Builds the error again from `toPlain()`. */
+    static fromPlain(plain) {
+        const base = new ApiException(String(plain.code), String(plain.message), plain.statusCode, undefined, plain.hasReason === true);
+        const e = plain.name === 'TradeOutcomeUnknownError'
+            ? new TradeOutcomeUnknownError(String(plain.operation), String(plain.clientRequestId), String(plain.connectionId ?? ''), base, plain.orderType) : base;
+        e.message = String(plain.message);
+        e.nothingSent = plain.nothingSent === true;
+        e.clientRequestId = plain.clientRequestId;
+        e.connectionId = plain.connectionId;
+        e.command = plain.command;
+        e.results = plain.results?.map((r) => ({ ...r, ...(r.error?.code ? { error: ApiException.fromPlain(r.error) } : {}) }));
+        return e;
+    }
 }
 exports.ApiException = ApiException;
 /**
- * A trading call lost its answer. The trade may or may not have happened. It was NOT sent again.
+ * A trading call lost its answer, or a helper was stopped after it had sent a trade. The trade may or may not have happened. It was NOT sent again.
  * Call `resolveOutcome` of the service layer with this error, and check the open positions before doing anything else.
  */
 class TradeOutcomeUnknownError extends ApiException {
@@ -106,11 +158,16 @@ class TradeOutcomeUnknownError extends ApiException {
     static CODE = 'TRADE_OUTCOME_UNKNOWN';
     /** For example OrderSend. */
     operation;
+    /** The connection the trade was sent on. Ask there, also after a new `connect`. Not shown when the error is printed. */
+    get connectionId() { return super.connectionId ?? ''; }
+    set connectionId(id) { super.connectionId = id; }
     /** The type of the lost order (OrderSend only). */
     orderType;
+    /** An unknown outcome is never a refusal, whatever its cause was. */
+    get isRefusal() { return false; }
     constructor(operation, clientRequestId, connectionId, cause, orderType) {
-        super(TradeOutcomeUnknownError.CODE, `${TradeOutcomeUnknownError.CODE}: ${operation} ${clientRequestId} on connection ${connectionId || '(none)'} lost its answer `
-            + `(${grpc.status[cause.statusCode]}); it may or may not have been executed and was not sent again.`, cause.statusCode, cause);
+        super(TradeOutcomeUnknownError.CODE, `${TradeOutcomeUnknownError.CODE}: ${operation} ${clientRequestId} on connection ${(0, exports.masked)(connectionId)}: the answer was lost or not awaited `
+            + `(${cause.code}); it may or may not have been executed and was not sent again.`, cause.statusCode, cause);
         this.name = 'TradeOutcomeUnknownError';
         this.operation = operation;
         this.clientRequestId = clientRequestId;
@@ -127,7 +184,8 @@ async function tagged(clientRequestId, connectionId, step) {
     catch (e) {
         if (e instanceof Error) {
             e.clientRequestId ??= clientRequestId;
-            e.connectionId ??= connectionId;
+            if (e.connectionId === undefined)
+                hide(e, 'connectionId', connectionId);
         }
         throw e;
     }

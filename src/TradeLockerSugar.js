@@ -40,6 +40,7 @@ exports.TradeLockerSugar = void 0;
 const grpc = __importStar(require("@grpc/grpc-js"));
 const codec_1 = require("./codec");
 const errors_1 = require("./errors");
+const sleep_1 = require("./sleep");
 const TradeLockerAccount_1 = require("./TradeLockerAccount");
 const TradeLockerService_1 = require("./TradeLockerService");
 const messages_1 = require("./messages");
@@ -52,6 +53,8 @@ class TradeLockerSugar {
     constructor(serviceOrAccount) {
         this.service = serviceOrAccount instanceof TradeLockerService_1.TradeLockerService ? serviceOrAccount : new TradeLockerService_1.TradeLockerService(serviceOrAccount);
     }
+    toJSON() { return { service: this.service }; }
+    [Symbol.for('nodejs.util.inspect.custom')]() { return `TradeLockerSugar ${JSON.stringify(this)}`; }
     /** Buys at market. */
     async buyMarket(symbol, units, options = {}) { return this.market('buy', symbol, units, options); }
     /** Sells at market. */
@@ -102,8 +105,14 @@ class TradeLockerSugar {
             request.takeProfit = { clear: true };
         return this.service.account.positionModify(request, call);
     }
-    /** Closes a position, or part of it when `units` is given. Without `units` it first reads the size of the position and then closes all of it. */
-    async close(positionId, units, options = {}) {
+    /**
+     * Closes a position, or part of it when `units` is given. `close(id)` (or `close(id, 'all')`) first reads the size of the position and then closes
+     * ALL of it, on a netting account also units that were there before your order. An undefined `units` is refused, so that an unknown size can
+     * never mean "everything".
+     */
+    async close(positionId, units = 'all', options = {}) {
+        if (arguments.length > 1 && (arguments[1] === undefined || arguments[1] === null))
+            throw new TypeError("units is not known. To close all of the position use close(id) or close(id, 'all').");
         (0, codec_1.onlyKeys)(options, TRADE, 'options');
         const { clientRequestId: given, ...call } = options;
         const pinned = this.service.pin(call);
@@ -112,7 +121,7 @@ class TradeLockerSugar {
             throw new TypeError('the position id is empty');
         return (0, errors_1.tagged)(clientRequestId, pinned.connectionId, async () => {
             let quantity = units;
-            if (quantity === undefined || quantity === null) {
+            if (quantity === 'all') {
                 quantity = (await this.service.positions(undefined, pinned)).find((p) => p.id === positionId)?.quantity;
                 if (quantity === undefined)
                     throw new errors_1.ApiException('POSITION_NOT_FOUND', 'POSITION_NOT_FOUND: ' + positionId, grpc.status.NOT_FOUND, undefined, true);
@@ -121,28 +130,50 @@ class TradeLockerSugar {
         });
     }
     /**
-     * Closes every open position (of one symbol when given), one after another, and returns one result per position. It stops sending after an
-     * unknown outcome (a lost answer or the state EXECUTION_UNKNOWN); the rest is reported with `attempted: false`. It sends at most one close per
-     * position and does not throw once the positions are known: look at `command.state` and `error` of every result.
+     * Closes every open position (of one symbol when given), one after another, and returns one result per position. It sends at most one close per
+     * position. It stops sending after an unknown outcome (a lost answer or the state EXECUTION_UNKNOWN); the rest is reported with
+     * `attempted: false`. Look at `command.state` and `error` of every result: an error does not throw.
+     * Only when you stop it (signal, `close()` of the account) it throws, with the results so far in `results` of the error: TradeOutcomeUnknownError
+     * when a close was sent, else an ApiException.
      */
     async closeAll(symbol, options = {}) {
         (0, codec_1.onlyKeys)(options, CALL, 'options');
         const pinned = this.service.pin(options);
-        const results = [];
-        let unknown = false;
-        for (const p of await this.service.positions(symbol, pinned)) {
-            const result = { positionId: p.id, clientRequestId: (0, TradeLockerAccount_1.newRequestId)(), connectionId: pinned.connectionId, attempted: !unknown && !pinned.signal?.aborted };
-            results.push(result);
-            if (!result.attempted)
-                continue;
+        const { connectionId, signal } = pinned;
+        const positions = await this.service.positions(symbol, pinned);
+        const results = positions.map((p) => ({ positionId: p.id, clientRequestId: (0, TradeLockerAccount_1.newRequestId)(), connectionId, attempted: false }));
+        let stop;
+        for (const [i, result] of results.entries()) {
+            if (signal?.aborted) {
+                stop = (0, sleep_1.cancelled)();
+                break;
+            }
             try {
-                result.command = await this.service.account.positionClose({ positionId: p.id, quantity: p.quantity, clientRequestId: result.clientRequestId }, pinned);
-                unknown = result.command.state === messages_1.CommandState.EXECUTION_UNKNOWN;
+                result.attempted = true;
+                result.command = await this.service.account.positionClose({ positionId: result.positionId, quantity: positions[i].quantity, clientRequestId: result.clientRequestId }, pinned);
+                if (result.command.state === messages_1.CommandState.EXECUTION_UNKNOWN)
+                    break;
             }
             catch (e) {
                 result.error = e;
-                unknown = e instanceof errors_1.TradeOutcomeUnknownError;
+                if (e instanceof errors_1.TradeOutcomeUnknownError)
+                    break;
+                if (!(e instanceof errors_1.ApiException) || e.nothingSent)
+                    result.attempted = false;
+                if (e instanceof errors_1.ApiException && e.nothingSent) {
+                    stop = e;
+                    break;
+                } // closed, cancelled, or the connection changed: the rest would end the same way
             }
+        }
+        if (signal?.aborted)
+            stop ??= (0, sleep_1.cancelled)();
+        if (stop) {
+            const last = results.filter((r) => r.attempted).pop();
+            const e = last ? (last.error instanceof errors_1.TradeOutcomeUnknownError ? last.error : new errors_1.TradeOutcomeUnknownError('PositionClose', last.clientRequestId, connectionId, stop)) : stop;
+            e.command ??= last?.command;
+            e.results = results;
+            throw e;
         }
         return results;
     }

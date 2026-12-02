@@ -19,7 +19,7 @@ export interface OrderRequest {
 export interface CommandRef {
     operation: string;
     clientRequestId: string;
-    /** The connection the trade was sent on. Default: the current connection. */
+    /** The connection the trade was sent on. Default: where this SDK sent it. */
     connectionId?: string;
     /** Set it to `limit` or `stop` for a pending order: such an order stays SUBMITTED while it rests. */
     orderType?: OrderType;
@@ -37,21 +37,22 @@ export interface ResolveOptions extends WaitOptions {
 export interface MarketResult {
     /** The last known state. COMPLETED means "processing finished", not "fully filled". */
     command: Command;
-    /** The position that was opened (or added to), with its real size in `quantity`. Undefined: no position was found. */
+    /** The position the order opened or changed. Its `quantity` is the size of the WHOLE position. Undefined: no position was found. */
     position?: Position;
+    /** `new`: the order opened the position. `existing`: it was there before and the order changed it (a netting account). */
+    kind?: 'new' | 'existing';
+    /** The units this order added to the position. Undefined: cannot tell. Close only these units. */
+    filled?: string;
     /** Set when the result or the positions could not be read after the trade. Then a position may be open. */
     positionsError?: unknown;
 }
 /** A time: milliseconds since 1970 as string or bigint, or a Date. */
 export type Time = string | bigint | Date;
 export declare class TradeLockerService {
+    #private;
     readonly account: TradeLockerAccount;
-    private readonly lists;
     constructor(account: TradeLockerAccount);
-    /** The options with the connection id of this moment. */
-    pin<T extends CallOptions>(options: T | undefined): T & {
-        connectionId: string;
-    };
+    toJSON(): unknown;
     /** Account balance, or undefined when not available. */
     balance(options?: CallOptions): Promise<string | undefined>;
     /** Account equity, or undefined when not available. */
@@ -82,21 +83,25 @@ export declare class TradeLockerService {
      * Waits for the result of a trade. It only reads; it never sends a trade. It asks on the connection the trade was sent on, also through short
      * outages, until the state is COMPLETED, REJECTED or EXPIRED_BEFORE_DISPATCH, or until the time is over. Then it returns the last known
      * command, whose state may still be open: that is neither success nor failure. A resting limit or stop order stays SUBMITTED and is
-     * returned as soon as its order id is known.
+     * returned as soon as its order id is known. When you stop it (signal, `close()`), it throws TradeOutcomeUnknownError with the last known
+     * command in `command`. A request id that was used on several connections needs a `connectionId`: else AMBIGUOUS_REQUEST_ID.
      */
     waitForResult(command: Command | CommandRef, options?: WaitOptions): Promise<Command>;
     /**
      * Asks what became of a trade whose answer was lost, or of a command that is not final. It only reads; it never sends the trade again, and it
      * asks on the connection the trade was sent on. Returns undefined when the service has no record of it there. That alone does not prove that
-     * nothing happened: check your positions. When the service cannot be reached in time it throws the original TradeOutcomeUnknownError again.
+     * nothing happened: check your positions. When the service cannot be reached in time, or when you stop it, it throws the original
+     * TradeOutcomeUnknownError again. When the service refuses the question, it throws a TradeOutcomeUnknownError with that reason as its cause.
      */
     resolveOutcome(lost: TradeOutcomeUnknownError | Command | CommandRef, options?: ResolveOptions): Promise<Command | undefined>;
     private ref;
     private poll;
     /**
      * Buys or sells at market, waits for the result and looks for the position: by the position id of the command, else by comparing the positions
-     * before and after. No position found means: nothing was filled, or it is not visible yet. Sent exactly once.
-     * When the answer is lost it asks what happened; only when that stays unknown it throws TradeOutcomeUnknownError.
+     * before and after. No position found means: nothing was filled, or it is not visible yet. On a netting account the order can change an older
+     * position: then `kind` is `existing` and `filled` says how many units this order added. Sent exactly once.
+     * When the answer is lost it asks what happened; only when that stays unknown it throws TradeOutcomeUnknownError. Stopping it (signal,
+     * `close()`) after the order was sent throws TradeOutcomeUnknownError too, with the last known command in `command`.
      */
     marketAndWait(side: Side, symbol: string, quantity: string, options?: CallOptions & {
         clientRequestId?: string;

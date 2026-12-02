@@ -18,7 +18,7 @@ async function startFake(options = {}) {
     s.last = call.request;
     s.lastId = header(call, 'id');
     s.sent.push({ name, id: s.lastId, request: call.request });
-    s.onTradeCall?.();
+    s.onTradeCall?.(name);
     if (s.hangTrades) return;
     if (s.sendFailure !== null && !(s.failOnlyNth && s.sent.length !== s.failOnlyNth)) return cb(fail(s.sendFailure, s.sendDetail));
     if (s.emptyCommand) return cb(null, new pb.Command());
@@ -43,20 +43,30 @@ async function startFake(options = {}) {
   });
   server.addService(grpcPb.ConnectionService, {
     connect(call, cb) {
-      s.connectCalls++; s.idOnConnect = header(call, 'id');
-      if (s.connectFailure) return cb(s.connectFailure);
+      s.connectCalls++; s.idOnConnect = header(call, 'id'); let answered = false; call.on('cancelled', () => { if (!answered) s.connectCancelled = true; });
+      if (s.connectDelay) { const f = s.connectFailure; return setTimeout(() => finish(f), s.connectDelay); }
+      return finish(s.connectFailure);
+      function finish(failure) {
+      answered = true;
+      if (failure) return cb(failure);
       if (call.request.getGrantId() !== 'grant-1') return cb(fail(grpc.status.NOT_FOUND, 'GRANT_NOT_FOUND: sign in again'));
       const data = new pb.ConnectionData();
       const id = s.forceId ?? s.idOnConnect ?? randomUUID();
       s.accountOf[id] = call.request.getAccountId();
+      s.openIds?.add(id);
       data.setId(id); data.setAccountId(call.request.getAccountId()); data.setEnvironment('demo');
-      data.setCreatedMs('9007199254740993');
+      data.setCreatedMs(s.createdMs ?? '9007199254740993');
       const reply = new pb.ConnectionReply(); reply.setData(data);
       cb(null, reply);
+      }
     },
-    connectByToken(call, cb) { cb(null, new pb.ConnectionReply()); },
+    connectByToken(call, cb) {
+      const reply = new pb.ConnectionReply();
+      if (s.tokenAccount) { const d = new pb.ConnectionData(); d.setId(header(call, 'id')); d.setAccountId(s.tokenAccount); d.setCreatedMs('9007199254740993'); reply.setData(d); }
+      cb(null, reply);
+    },
     reconnect(call, cb) { s.force = call.request.hasForceReconnection(); const r = new pb.ReconnectReply(); r.setData(new pb.ReconnectData()); cb(null, r); },
-    disconnect(call, cb) { s.disconnected.push(header(call, 'id')); if (s.disconnectFailure) return cb(s.disconnectFailure); cb(null, new pb.Empty()); },
+    disconnect(call, cb) { if (s.disconnectHang === true || (s.disconnectHang && s.disconnectHang === header(call, 'id'))) return; s.disconnected.push(header(call, 'id')); if (s.openIds && !s.openIds.delete(header(call, 'id'))) return cb(fail(grpc.status.NOT_FOUND, 'TERMINAL_INSTANCE_NOT_FOUND: gone')); const bad = s.disconnectFailures?.[header(call, 'id')] ?? s.disconnectFailure; if (bad) return cb(bad); cb(null, new pb.Empty()); },
   });
   server.addService(grpcPb.AccountHelperService, {
     accountSummary(call, cb) {
@@ -71,8 +81,10 @@ async function startFake(options = {}) {
       s.openedCalls = (s.openedCalls ?? 0) + 1;
       const answer = s.positions ? s.positions(s.openedCalls) : [['p1', '7'], ['p2', '8']];
       if (!Array.isArray(answer)) return cb(answer);
+      s.onOpened?.(s.openedCalls);
+      if (s.hangOpenedFrom && s.openedCalls >= s.hangOpenedFrom) return;
       for (const [id, symbol, side = 'buy', quantity = '600.50'] of answer) {
-        const p = new pb.Position(); p.setId(id); p.setSymbolId(symbol); p.setSide(side); p.setQuantity(decimal(quantity)); reply.addPositions(p);
+        const p = new pb.Position(); p.setId(id); p.setSymbolId(symbol); p.setSide(side); p.setQuantity(decimal(quantity)); reply.addPositions(p); // [id, symbol, side, quantity]
       }
       cb(null, reply);
     },
@@ -98,6 +110,7 @@ async function startFake(options = {}) {
     s.getCommandCalls++;
     s.commandIds = [...(s.commandIds ?? []), header(call, 'id')];
     const next = s.commandAnswers.shift();
+    s.onGetCommand?.();
     if (next && typeof next === 'object') return cb(next);
     if (s.missingCommand) return cb(fail(grpc.status.NOT_FOUND, 'Command not found.'));
     const c = new pb.Command();
@@ -115,6 +128,18 @@ async function startFake(options = {}) {
       s.streamCalls++;
       s.streamIds = [...(s.streamIds ?? []), header(call, 'id')];
       if (s.silentStream) return;
+      if (s.burst) {
+        let n = 0;
+        for (let i = 0; i < s.burst; i++) {
+          for (const id of call.request.getSymbolIdsList()) {
+            const q = new pb.Quote(); q.setSymbolId(id); q.setBid(decimal(String(++n)));
+            const e = new pb.StreamEvent(); e.setSequence(String(n)); e.setKind('quote'); e.setQuote(q);
+            call.write(e);
+          }
+        }
+        s.burstDone = true;
+        return;
+      }
       const q = new pb.Quote(); q.setSymbolId(call.request.getSymbolIdsList()[0]);
       const e = new pb.StreamEvent(); e.setSequence('9007199254740993'); e.setKind('quote'); e.setQuote(q);
       call.write(e);
@@ -123,7 +148,21 @@ async function startFake(options = {}) {
       else if (s.failStreams-- > 0) call.emit('error', fail(grpc.status.UNAVAILABLE, 'SERVICE_STARTING: wait'));
       else call.end();
     },
-    onTrade(call) { call.emit('error', fail(grpc.status.PERMISSION_DENIED, 'INSUFFICIENT_FUNDS: top up')); },
+    onTrade(call) {
+      if (s.burst) {
+        let n = 0;
+        const timer = setInterval(() => {
+          if (++n > s.burst) { clearInterval(timer); s.burstDone = true; return; }
+          const p = new pb.Position(); p.setId('p' + n);
+          const snap = new pb.Snapshot(); snap.addPositions(p);
+          const e = new pb.StreamEvent(); e.setSequence(String(n)); e.setKind('snapshot'); e.setSnapshot(snap);
+          call.write(e);
+        }, 2);
+        call.on('cancelled', () => clearInterval(timer));
+        return;
+      }
+      call.emit('error', fail(grpc.status.PERMISSION_DENIED, 'INSUFFICIENT_FUNDS: top up'));
+    },
     onAccount(call) {
       call.on('cancelled', () => { s.streamsEnded++; s.onStreamEnded?.(); });
       call.write(new pb.StreamEvent());

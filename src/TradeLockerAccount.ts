@@ -6,13 +6,14 @@
 import * as grpc from '@grpc/grpc-js';
 import { randomUUID } from 'crypto';
 import { encode, decode } from './codec';
-import { ApiException, TradeOutcomeUnknownError, tagged } from './errors';
-import { cancelled, sleep } from './sleep';
+import { ApiException, TradeOutcomeUnknownError, masked, tagged } from './errors';
+import { cancelled, duration, sleep } from './sleep';
+import { EventStream } from './stream';
+import type { StreamName, StreamReconnect } from './stream';
 import type {
   AccountSummaryReply, AuthenticationReply, AuthenticationRequest, BarsReply, BarsRequest, CancelOrderRequest, CapabilitiesReply,
   ClosePositionRequest, Command, ConnectionData, HistoryReply, HistoryRequest, Instrument, InstrumentsReply, JournalReply, ModifyOrderRequest,
   ModifyPositionRequest, OrderType, PlaceOrderRequest, ProviderAccount, Quote, ReconnectData, RequiredMarginReply, RequiredMarginRequest, Snapshot,
-  StreamEvent,
 } from './messages';
 
 /** The generated gRPC clients (package/tradelocker_grpc_pb.js). */
@@ -20,8 +21,15 @@ export const grpcPb: any = require('../package/tradelocker_grpc_pb');
 
 const GUID = /^([0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const CLIENT_REQUEST_ID = /^[A-Za-z0-9_-]{8,100}$/;
-/** Reasons after which a stream is opened again although the service gave a reason. */
-const RESUBSCRIBE: readonly string[] = ['RATE_LIMITED', 'AUTHORITY_BUSY', 'ACCOUNT_RESYNCHRONIZATION_REQUIRED', 'TRADE_HISTORY_OVERFLOW_RESYNCHRONIZE'];
+/** @internal The connection an operation belongs to. It is captured when the operation starts. */
+export const LEASE: unique symbol = Symbol('lease');
+/** @internal */
+export interface Lease { readonly id: string; readonly version: number }
+/** How long "not found" is not believed for an id whose Connect ended unclear: the service may still be opening it. */
+const UNCLEAR_MS = 5000;
+
+/** @internal What is known about one connection id. */
+interface ConnectionState { lease: number; symbols: number; accountId?: string; createdMs?: string; unclearUntil?: number; ended?: boolean }
 
 export interface TradeLockerAccountOptions {
   /** MetaRPC API key. Default: the environment variable MRPC_API_KEY, else TRIAL. */
@@ -32,31 +40,21 @@ export interface TradeLockerAccountOptions {
   id?: string;
   /** Time limit of one ordinary call in milliseconds. Default 30000. */
   callTimeoutMs?: number;
-  /** A stream without any event for this long is opened again. Default 45000. */
+  /** A stream without any event for this many milliseconds is opened again. Default 45000, at most 2147483647. */
   streamSilenceMs?: number;
   /** Extra grpc-js channel options. The options that switch off automatic retries cannot be overridden. */
   channelOptions?: grpc.ChannelOptions;
 }
 
 export interface CallOptions {
-  /** Cancels the call. A cancelled trading call that was already sent throws TradeOutcomeUnknownError. */
+  /** Cancels the call. A trading call or helper that has already sent a trade then throws TradeOutcomeUnknownError. */
   signal?: AbortSignal;
   /** The connection to use. Default: the connection of the account object at the moment of the call. */
   connectionId?: string;
   /** Time limit of this call in milliseconds. Default: `callTimeoutMs` of the account. */
   timeoutMs?: number;
-}
-
-/** Tells you that a stream was lost, or ended by the service (code STREAM_ENDED), and is opened again. */
-export interface StreamReconnect {
-  /** Which stream. */
-  stream: 'OnQuotes' | 'OnTrade' | 'OnAccount';
-  /** 1 for the first lost connection since the last event. */
-  attempt: number;
-  /** Milliseconds until the next try. */
-  waitMs: number;
-  /** Why the stream ended. The code is STREAM_ENDED after a normal end and STREAM_SILENT when no event arrived for too long. */
-  cause: ApiException;
+  /** @internal */
+  [LEASE]?: Lease;
 }
 
 export interface StreamOptions {
@@ -94,35 +92,46 @@ export class TradeLockerAccount {
   /** The gRPC endpoint this account talks to ("host:port"). */
   readonly grpcServer: string;
   /** The MetaRPC API key in use. */
-  readonly apiKey: string;
+  get apiKey(): string { return this.#apiKey; }
   /** Time limit of one ordinary call in milliseconds. */
-  callTimeoutMs: number;
+  get callTimeoutMs(): number { return this.#callTimeoutMs; }
+  set callTimeoutMs(value: number) { this.#callTimeoutMs = duration(value, 'callTimeoutMs'); }
 
-  private connection: string;
-  private readonly givenId: string;
-  private readonly opened: string[] = [];
-  private grant = '';
-  private providerAccounts: ProviderAccount[] = [];
-  private readonly secure: boolean;
-  private readonly streamSilenceMs: number;
-  private readonly channel: grpc.Channel;
-  private readonly clients: Record<string, any> = {};
-  private readonly openStreams = new Set<grpc.ClientReadableStream<any>>();
-  private closed = false;
-  private readonly closing = new AbortController();
+  // Private fields (#) are never printed.
+  readonly #apiKey: string;
+  #callTimeoutMs: number;
+  #connection: string;
+  readonly #givenId: string;
+  readonly #opened: string[] = [];
+  /** Connect calls that are running now: the id that is being tried. */
+  readonly #connecting = new Map<Promise<unknown>, { tried: string; accountId: string }>();
+  /** The id of an unclear Connect, per account: the next Connect to that account uses it again. */
+  readonly #unclear = new Map<string, string>();
+  readonly #states = new Map<string, ConnectionState>();
+  /** Where trades were sent: operation and request id -> connection ids. */
+  readonly #sentOn = new Map<string, Set<string>>();
+  #grant = '';
+  #providerAccounts: ProviderAccount[] = [];
+  readonly #secure: boolean;
+  readonly #streamSilenceMs: number;
+  readonly #channel: grpc.Channel;
+  readonly #clients: Record<string, any> = {};
+  readonly #streams = new Map<EventStream, string>();
+  #closed = false;
 
   /** Creates the client. No network call is made. */
   constructor(options: TradeLockerAccountOptions = {}) {
     const key = options.apiKey?.trim() || process.env.MRPC_API_KEY?.trim();
-    this.apiKey = key || 'TRIAL';
+    this.#apiKey = key || 'TRIAL';
+    if (!isHeader(this.#apiKey)) throw new TypeError('The API key has characters that cannot be sent.');
     const { target, secure } = endpoint(options.grpcServer?.trim() || TradeLockerAccount.DEFAULT_SERVER);
     this.grpcServer = target;
-    this.secure = secure;
+    this.#secure = secure;
     if (options.id && !GUID.test(options.id)) throw new TypeError('The connection id must be a GUID.');
-    this.givenId = this.connection = options.id ?? '';
-    this.callTimeoutMs = options.callTimeoutMs ?? 30000;
-    this.streamSilenceMs = options.streamSilenceMs ?? 45000;
-    this.channel = new grpc.Channel('dns:' + target, secure ? grpc.credentials.createSsl() : grpc.credentials.createInsecure(), {
+    this.#givenId = this.#connection = options.id ?? '';
+    this.#callTimeoutMs = duration(options.callTimeoutMs ?? 30000, 'callTimeoutMs');
+    this.#streamSilenceMs = duration(options.streamSilenceMs ?? 45000, 'streamSilenceMs');
+    this.#channel = new grpc.Channel('dns:' + target, secure ? grpc.credentials.createSsl() : grpc.credentials.createInsecure(), {
       // After a long outage grpc-js would wait up to two minutes before it tries again. Every call fails during that wait.
       'grpc.initial_reconnect_backoff_ms': 500,
       'grpc.max_reconnect_backoff_ms': 5000,
@@ -137,20 +146,32 @@ export class TradeLockerAccount {
       'grpc.service_config_disable_resolution': 1,
     });
     for (const name of ['Authentication', 'Connection', 'AccountHelper', 'MarketInfo', 'TradingHelper', 'QuoteHistory', 'SubscriptionService', 'Capabilities']) {
-      this.clients[name] = new grpcPb[`${name}Client`](target, null, { channelOverride: this.channel });
+      this.#clients[name] = new grpcPb[`${name}Client`](target, null, { channelOverride: this.#channel });
     }
   }
 
   /** The current connection id. Set by `connect`; pass a GUID to the constructor to keep the same id on every run. */
-  get id(): string { return this.connection; }
-  /** Every connection this object opened and did not disconnect, oldest first. Each one is billed until `disconnect(connectionId)`. */
-  get connectionIds(): readonly string[] { return [...this.opened]; }
+  get id(): string { return this.#connection; }
+  /**
+   * Every connection this object opened, or may have opened when the answer to `connect` was lost, and did not disconnect, oldest first.
+   * Each one is billed until it is disconnected: see `disconnectAll`.
+   */
+  get connectionIds(): readonly string[] { return [...this.#opened]; }
   /** True without an own API key: about 15 minutes, 3 connections per sign-in, and the service chooses the connection ids. */
-  get isTrial(): boolean { return this.apiKey === 'TRIAL'; }
+  get isTrial(): boolean { return this.#apiKey === 'TRIAL'; }
   /** The grant of the last sign-in. Keep it to connect again without a new sign-in: `connect(accountId, grantId)`. */
-  get grantId(): string { return this.grant; }
+  get grantId(): string { return this.#grant; }
   /** The broker accounts the last sign-in returned. */
-  get accounts(): readonly ProviderAccount[] { return this.providerAccounts; }
+  get accounts(): readonly ProviderAccount[] { return this.#providerAccounts; }
+
+  /** @internal */
+  get grpcChannel(): grpc.Channel { return this.#channel; }
+
+  /** What printing and JSON show: never the key, the grant or a connection id in full. */
+  toJSON(): unknown {
+    return { grpcServer: this.grpcServer, trial: this.isTrial, connection: this.#connection ? masked(this.#connection) : 'none', openConnections: this.#opened.length, accounts: this.#providerAccounts.length };
+  }
+  [Symbol.for('nodejs.util.inspect.custom')](): string { return `TradeLockerAccount ${JSON.stringify(this)}`; }
 
   // ---------------------------------------------------------------- sign-in
 
@@ -161,62 +182,208 @@ export class TradeLockerAccount {
 
   /** The raw sign-in call. Fills `grantId` and `accounts`. Not retried. */
   async authenticate(request: AuthenticationRequest, options?: CallOptions): Promise<AuthenticationReply> {
-    const reply = await this.once<AuthenticationReply>('Authentication', 'authenticate', encode('AuthenticationRequest', request), 'AuthenticationReply', '', options);
-    this.grant = reply.grantId;
-    this.providerAccounts = [...reply.accounts];
+    const reply = await this.once<AuthenticationReply>('Authentication', 'authenticate', encode('AuthenticationRequest', request), 'AuthenticationReply', undefined, options);
+    this.#grant = reply.grantId;
+    this.#providerAccounts = [...reply.accounts];
     return reply;
   }
 
   /**
    * Opens one account of the grant. Fills `id`. Not retried, and it does not close an earlier connection (see `connectionIds`).
-   * When the answer is lost, the error's `connectionId` is the id that was tried. Give it as `connectionId` option to repeat the call safely,
-   * or pass it to `disconnect`.
+   * When the answer is lost the connection may be open and billed: its id stays in `connectionIds`, and the next `connect` to the same account
+   * uses the same id again, which is safe. The error's `connectionId` is the id that was tried. A signal only stops the waiting: the call goes on,
+   * and `disconnectAll` waits for it and closes what it opened.
    */
   async connect(accountId: string, grantId?: string, options: CallOptions = {}): Promise<ConnectionData> {
-    const message = encode('ConnectRequest', { accountId, grantId: grantId ?? this.grant });
-    const tried = options.connectionId || this.givenId || randomUUID();
+    const message = encode('ConnectRequest', { accountId, grantId: grantId ?? this.#grant });
+    const tried = options.connectionId || this.#givenId || this.#unclear.get(accountId) || randomUUID();
     if (!GUID.test(tried)) throw new TypeError('The connection id must be a GUID.');
+    this.ready(undefined, options.signal);
+    // A Connect that was sent is never cancelled: the service could finish it after we had "closed" the id, and it would stay open and billed.
+    const call = this.openConnection(accountId, message, tried, options);
+    this.#connecting.set(call, { tried, accountId });
+    call.then(() => this.#connecting.delete(call), () => this.#connecting.delete(call));
+    const data = await this.unlessAborted(call, options.signal, tried);
+    if (grantId !== undefined) this.#grant = grantId;
+    this.#connection = data.id;
+    return data;
+  }
+
+  /** The Connect call itself. It does its bookkeeping also when nobody waits for it any more. */
+  private async openConnection(accountId: string, message: any, tried: string, options: CallOptions): Promise<ConnectionData> {
     let data: ConnectionData;
     try {
-      data = present((await this.once<{ data?: ConnectionData }>('Connection', 'connect', message, 'ConnectionReply', tried, options)).data);
+      data = present((await this.once<{ data?: ConnectionData }>('Connection', 'connect', message, 'ConnectionReply', { id: tried, version: -1 }, { timeoutMs: options.timeoutMs })).data);
     } catch (e) {
-      if (e instanceof ApiException) e.connectionId ??= tried;
+      if (e instanceof ApiException) {
+        e.connectionId ??= tried;
+        // A refusal changes nothing: an id that was open before stays open. After anything else the connection may exist.
+        if (!e.isRefusal && !e.nothingSent) {
+          this.remember(tried);
+          this.#unclear.set(accountId, tried);
+          const state = this.state(tried);
+          state.unclearUntil = Date.now() + UNCLEAR_MS;
+          // The id may belong to the new account now: what was started before must not reach it.
+          if (state.ended || (state.accountId !== undefined && state.accountId !== accountId)) {
+            state.lease++;
+            state.symbols++;
+            state.accountId = state.createdMs = undefined;
+            state.ended = true;
+            this.recheckStreams(tried);
+          }
+        }
+      }
       throw e;
     }
-    if (grantId !== undefined) this.grant = grantId;
+    if (this.#unclear.get(accountId) === tried) this.#unclear.delete(accountId);
+    this.state(data.id).unclearUntil = undefined;
     this.remember(data.id);
-    this.connection = data.id;
+    this.renew(data);
     return data;
+  }
+
+  /** Stops waiting when the caller aborts; the call goes on. */
+  private unlessAborted<T>(call: Promise<T>, signal: AbortSignal | undefined, connectionId: string): Promise<T> {
+    if (!signal) return call;
+    return new Promise<T>((resolve, reject) => {
+      const stop = () => {
+        const e = cancelled();
+        e.nothingSent = false;
+        e.connectionId = connectionId;
+        reject(e);
+      };
+      signal.addEventListener('abort', stop, { once: true });
+      const done = () => signal.removeEventListener('abort', stop);
+      call.then((v) => { done(); resolve(v); }, (e) => { done(); reject(e); });
+    });
   }
 
   /** Checks the connection named by `id` without opening a new one. */
   async connectByToken(options?: CallOptions): Promise<ConnectionData> {
     const data = present((await this.read<{ data?: ConnectionData }>('Connection', 'connectByToken', encode('Empty', {}), 'ConnectionReply', options)).data);
     this.remember(data.id);
+    this.renew(data);
     return data;
   }
 
   /** Repairs the broker link of the connection. Nothing is sent to the market. Not retried. */
   async reconnect(force = false, options: CallOptions = {}): Promise<ReconnectData> {
     const message = encode('ReconnectRequest', force ? { forceReconnection: true } : {});
-    return present((await this.once<{ data?: ReconnectData }>('Connection', 'reconnect', message, 'ReconnectReply', this.using(options), options)).data);
+    const lease = this.lease(options);
+    const data = present((await this.once<{ data?: ReconnectData }>('Connection', 'reconnect', message, 'ReconnectReply', lease, options)).data);
+    if (GUID.test(lease.id)) this.remember(lease.id);
+    return data;
   }
 
-  /** Closes a connection (default: the current one) and ends its billing. Open positions and orders stay at the broker. Not retried. */
-  async disconnect(connectionId?: string, options: CallOptions = {}): Promise<void> {
+  /**
+   * Closes a connection (default: the current one) and ends its billing. Open positions and orders stay at the broker. Not retried.
+   * It takes at most 10 seconds and cannot be cancelled, so that it also works while your program is being stopped.
+   */
+  async disconnect(connectionId?: string, options: { timeoutMs?: number } = {}): Promise<void> {
     if (connectionId !== undefined && typeof connectionId !== 'string') throw new TypeError('disconnect takes a connection id');
-    const target = connectionId ?? this.using(options);
-    const forget = () => { const at = this.opened.indexOf(target); if (at >= 0) this.opened.splice(at, 1); };
-    try { await this.once('Connection', 'disconnect', encode('Empty', {}), 'Empty', target, options); } catch (e) {
-      if (e instanceof ApiException && e.code === 'TERMINAL_INSTANCE_NOT_FOUND') forget(); // it is already closed
-      throw e;
+    const id = connectionId || this.#connection;
+    const timeoutMs = duration(options.timeoutMs ?? Math.min(10_000, this.#callTimeoutMs), 'timeoutMs');
+    const until = Date.now() + timeoutMs;
+    for (;;) {
+      try {
+        await this.once('Connection', 'disconnect', encode('Empty', {}), 'Empty', { id, version: -1 }, { timeoutMs: Math.max(until - Date.now(), 100) });
+        this.forget(id);
+        return;
+      } catch (e) {
+        if (e instanceof ApiException) e.connectionId ??= id;
+        if (e instanceof ApiException && e.code === 'TERMINAL_INSTANCE_NOT_FOUND') {
+          const unclearUntil = this.state(id).unclearUntil ?? 0;
+          if (Date.now() < Math.min(unclearUntil, until)) { await sleep(250); continue; } // the service may still be opening it
+          if (Date.now() >= unclearUntil) this.forget(id); // it is already closed
+        }
+        throw e;
+      }
     }
-    forget();
+  }
+
+  /**
+   * Closes every connection of `connectionIds` and the current one, all at the same time, and ends their billing. A connection that is already
+   * closed counts as done. It does not throw: it returns the ids that could not be closed. Those may still be open and billed.
+   */
+  async disconnectAll(options: { timeoutMs?: number } = {}): Promise<string[]> {
+    const timeoutMs = duration(options.timeoutMs ?? Math.min(10_000, this.#callTimeoutMs), 'timeoutMs');
+    if (this.#connecting.size) {
+      const limit = new AbortController(); // a Connect that is just running may open one more connection
+      await Promise.race([Promise.allSettled([...this.#connecting.keys()]), sleep(timeoutMs, limit.signal).catch(() => { /* not needed any more */ })]);
+      limit.abort();
+      for (const { tried: id } of this.#connecting.values()) { // still running: it may open at any moment
+        this.remember(id);
+        this.state(id).unclearUntil = Date.now() + UNCLEAR_MS;
+      }
+    }
+    // The id that is in use counts too, also when it was only given to the constructor: it may be open from an earlier run.
+    const current = this.#connection;
+    const ids = [...this.#opened, ...(current && !this.state(current).ended && !this.#opened.some((x) => same(x, current)) ? [current] : [])];
+    const results = await Promise.all(ids.map(async (id) => { // all at the same time: a slow one must not use up the time of the others
+      try { await this.disconnect(id, { timeoutMs }); return undefined; } catch (e) {
+        return e instanceof ApiException && e.code === 'TERMINAL_INSTANCE_NOT_FOUND' && !this.#opened.includes(id) ? undefined : id;
+      }
+    }));
+    return results.filter((id): id is string => id !== undefined);
   }
 
   private remember(id: string): void {
-    if (id && !this.opened.includes(id)) this.opened.push(id);
+    if (id && !this.#opened.some((x) => same(x, id))) this.#opened.push(id);
   }
+
+  private forget(id: string): void {
+    const at = this.#opened.findIndex((x) => same(x, id));
+    if (at >= 0) this.#opened.splice(at, 1);
+    for (const [account, unclear] of this.#unclear) if (same(unclear, id)) this.#unclear.delete(account);
+    const state = this.state(id);
+    state.lease++;
+    state.symbols++;
+    state.accountId = state.createdMs = state.unclearUntil = undefined;
+    state.ended = true;
+    this.recheckStreams(id);
+  }
+
+  /** After a Connect: symbol lists start again; what was started on another account under this id must not go on. */
+  private renew(data: ConnectionData): void {
+    const state = this.state(data.id);
+    state.symbols++;
+    if (state.ended || (state.accountId !== undefined && (state.accountId !== data.accountId || state.createdMs !== data.createdMs))) state.lease++;
+    state.ended = false;
+    state.accountId = data.accountId;
+    state.createdMs = data.createdMs;
+    this.recheckStreams(data.id);
+  }
+
+  private recheckStreams(id: string): void {
+    for (const [stream, connectionId] of this.#streams) if (same(connectionId, id)) stream.recheck();
+  }
+
+  private state(id: string): ConnectionState {
+    const key = canonical(id);
+    let state = this.#states.get(key);
+    if (!state) this.#states.set(key, state = { lease: 0, symbols: 0 });
+    return state;
+  }
+
+  /** @internal The connection of this moment, or the one the options name. */
+  lease(options?: CallOptions): Lease {
+    if (options?.[LEASE]) return options[LEASE];
+    if (options?.connectionId !== undefined && !isHeader(options.connectionId)) throw new TypeError('connectionId must be printable text and not empty');
+    const id = options?.connectionId ?? this.#connection;
+    return { id, version: this.state(id).lease };
+  }
+
+  /** @internal The options with the connection of this moment, for a helper of several steps. */
+  pin<T extends CallOptions>(options: T | undefined): T & { connectionId: string } {
+    const lease = this.lease(options);
+    return { ...(options as T), connectionId: lease.id, [LEASE]: lease };
+  }
+
+  /** @internal Changes with every Connect and Disconnect of the connection: a symbol list is valid for one value only. */
+  symbolsVersion(lease: Lease): number { return this.state(lease.id).symbols; }
+
+  /** @internal The connections a trade with this request id was sent on. */
+  sentOn(operation: string, clientRequestId: string): string[] { return [...this.#sentOn.get(operation + ' ' + clientRequestId) ?? []]; }
 
   // ---------------------------------------------------------------- reads
 
@@ -265,8 +432,9 @@ export class TradeLockerAccount {
   }
   /** The stored state of a trading command. A command belongs to its connection: pass `connectionId` after a new `connect`. */
   async getCommand(operation: string, clientRequestId: string, options: CallOptions = {}): Promise<Command> {
-    const connectionId = this.using(options);
-    const command = await this.read<Command>('TradingHelper', 'getCommand', encode('GetCommandRequest', { operation, clientRequestId }), 'Command', { ...options, connectionId });
+    const lease = this.lease(options);
+    const connectionId = lease.id;
+    const command = await this.read<Command>('TradingHelper', 'getCommand', encode('GetCommandRequest', { operation, clientRequestId }), 'Command', { ...options, [LEASE]: lease });
     return { ...command, connectionId };
   }
 
@@ -295,55 +463,82 @@ export class TradeLockerAccount {
 
   // ---------------------------------------------------------------- streams
 
-  /** Live quotes of 1 to 20 symbols. Subscribes again when the service ends the stream; event sequence numbers then start again. */
-  onQuotes(symbolIds: readonly string[], options: StreamOptions = {}): AsyncGenerator<StreamEvent, void, undefined> {
+  /**
+   * Live quotes of 1 to 20 symbols. Subscribes again when the service ends the stream; event sequence numbers then start again.
+   * When your loop is slow you get the newest quote of every symbol, not old ones.
+   */
+  onQuotes(symbolIds: readonly string[], options: StreamOptions = {}): EventStream {
     if (!Array.isArray(symbolIds) || symbolIds.length < 1 || symbolIds.length > 20) throw new TypeError('Subscribe to 1 to 20 symbols.');
-    return this.stream('OnQuotes', encode('SubscribeRequest', { symbolIds }), options, options.connectionId ?? this.connection);
+    return this.stream('OnQuotes', encode('SubscribeRequest', { symbolIds }), options);
   }
   /**
    * Positions and orders. Every event is the full list. It comes on every change and is repeated while nothing changes (about 10 times a second
-   * on TradeLocker, about once a second on cTrader). Compare it with the previous list to find changes.
+   * on TradeLocker, about once a second on cTrader). Compare it with the previous list to find changes. When your loop is slow you get the newest list.
    */
-  onTrade(options: StreamOptions = {}): AsyncGenerator<StreamEvent, void, undefined> {
-    return this.stream('OnTrade', encode('Empty', {}), options, options.connectionId ?? this.connection);
+  onTrade(options: StreamOptions = {}): EventStream {
+    return this.stream('OnTrade', encode('Empty', {}), options);
   }
-  /** Account figures, at least once a second. */
-  onAccount(options: StreamOptions = {}): AsyncGenerator<StreamEvent, void, undefined> {
-    return this.stream('OnAccount', encode('Empty', {}), options, options.connectionId ?? this.connection);
+  /** Account figures, at least once a second. When your loop is slow you get the newest figures. */
+  onAccount(options: StreamOptions = {}): EventStream {
+    return this.stream('OnAccount', encode('Empty', {}), options);
   }
 
   /** Closes the network channel and ends running streams quietly. It does not disconnect the account and does not stop billing; call `disconnect` for that. */
   close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.closing.abort();
-    for (const call of this.openStreams) call.cancel();
-    this.channel.close();
+    if (this.#closed) return;
+    this.#closed = true;
+    for (const stream of [...this.#streams.keys()]) stream.stop();
+    this.#channel.close();
   }
 
   // ---------------------------------------------------------------- plumbing
 
-  private using(options: CallOptions | undefined): string { return options?.connectionId ?? this.connection; }
-
   private metadata(id: string): grpc.Metadata {
     const metadata = new grpc.Metadata();
-    metadata.set('apikey', this.apiKey);
+    metadata.set('apikey', this.#apiKey);
     if (id) metadata.set('id', id);
     return metadata;
   }
 
   /** Throws when nothing may be sent any more. */
-  private ready(signal?: AbortSignal): void {
-    if (this.closed) throw new ApiException('CLIENT_CLOSED', 'CLIENT_CLOSED: close() was called on this account.', grpc.status.FAILED_PRECONDITION, undefined, true);
+  private ready(lease: Lease | undefined, signal?: AbortSignal): void {
+    if (this.#closed) throw ApiException.notSent('CLIENT_CLOSED', 'close() was called on this account.');
     if (signal?.aborted) throw cancelled();
+    if (lease && lease.version >= 0 && this.state(lease.id).lease !== lease.version) {
+      const e = ApiException.notSent('CONNECTION_CHANGED', 'the connection was closed or now belongs to another account. Nothing was sent.');
+      e.connectionId = lease.id;
+      throw e;
+    }
+  }
+
+  /**
+   * While a Connect to another account is running on this id, nobody knows whose id it is. Wait for its end: after a refusal the call goes on, else
+   * `ready` refuses it.
+   */
+  private async settled(lease: Lease | undefined, signal?: AbortSignal): Promise<void> {
+    if (!lease || lease.version < 0) return;
+    for (;;) {
+      const running = [...this.#connecting].find(([, c]) => same(c.tried, lease.id) && this.state(lease.id).accountId !== c.accountId);
+      if (!running) return;
+      const limit = new AbortController();
+      const stop = () => limit.abort();
+      signal?.addEventListener('abort', stop, { once: true });
+      await Promise.race([running[0].then(() => undefined, () => undefined), sleep(2147483647, limit.signal).catch(() => undefined)]);
+      signal?.removeEventListener('abort', stop);
+      limit.abort();
+      if (signal?.aborted) throw cancelled();
+      await undefined; // lets the bookkeeping of the Connect run
+    }
   }
 
   /** Sends one unary call exactly once. */
-  private async once<T>(service: string, method: string, request: any, reply: string, id: string, options: CallOptions = {}): Promise<T> {
-    this.ready(options.signal);
+  private async once<T>(service: string, method: string, request: any, reply: string, lease: Lease | undefined, options: CallOptions = {}): Promise<T> {
+    const timeoutMs = options.timeoutMs === undefined ? this.#callTimeoutMs : duration(options.timeoutMs, 'timeoutMs');
+    if (this.#connecting.size) await this.settled(lease, options.signal);
+    this.ready(lease, options.signal);
     const message = await new Promise<any>((resolve, reject) => {
-      const deadline = Date.now() + (options.timeoutMs ?? this.callTimeoutMs);
-      const call = this.clients[service][method](request, this.metadata(id), { deadline }, (error: any, value: any) => {
+      const deadline = Date.now() + timeoutMs;
+      const call = this.#clients[service][method](request, this.metadata(lease?.id ?? ''), { deadline }, (error: any, value: any) => {
         options.signal?.removeEventListener('abort', abort);
         if (error) reject(ApiException.from(error)); else resolve(value);
       });
@@ -355,9 +550,9 @@ export class TradeLockerAccount {
 
   /** Up to three tries on UNAVAILABLE, all on the same connection. Only for calls that change nothing. */
   private async read<T>(service: string, method: string, request: any, reply: string, options: CallOptions = {}): Promise<T> {
-    const id = this.using(options);
+    const lease = this.lease(options);
     for (let attempt = 1; ; attempt++) {
-      try { return await this.once<T>(service, method, request, reply, id, options); } catch (e) {
+      try { return await this.once<T>(service, method, request, reply, lease, options); } catch (e) {
         if (!(e instanceof ApiException) || e.statusCode !== grpc.status.UNAVAILABLE || attempt >= 3) throw e;
         await sleep(250 * attempt, options.signal);
       }
@@ -366,7 +561,8 @@ export class TradeLockerAccount {
 
   /** A trading call: one send, and an error that says so when the answer is lost. */
   private trade(operation: string, type: string, request: object, options: CallOptions = {}): Promise<Command> {
-    const connectionId = this.using(options);
+    const lease = this.lease(options);
+    const connectionId = lease.id;
     const given = (request as any)?.clientRequestId;
     const clientRequestId: any = given === undefined || given === null || given === '' ? newRequestId() : given;
     if (typeof clientRequestId !== 'string' || !CLIENT_REQUEST_ID.test(clientRequestId)) throw new TypeError('clientRequestId must be 8 to 100 characters of A-Z a-z 0-9 _ -');
@@ -375,87 +571,52 @@ export class TradeLockerAccount {
       if (order?.type === 'market' && order.price !== undefined && order.price !== null) throw new TypeError('a market order has no price');
       const orderType: OrderType | undefined = order?.type;
       const message = encode(type, { ...request, clientRequestId });
-      this.ready(options.signal);
+      if (options.timeoutMs !== undefined) duration(options.timeoutMs, 'timeoutMs');
+      if (this.#connecting.size) await this.settled(lease, options.signal);
+      this.ready(lease, options.signal);
+      this.noteSent(operation + ' ' + clientRequestId, connectionId);
       try {
-        const command = await this.once<Command>('TradingHelper', operation[0].toLowerCase() + operation.slice(1), message, 'Command', connectionId, options);
+        const command = await this.once<Command>('TradingHelper', operation[0].toLowerCase() + operation.slice(1), message, 'Command', lease, options);
         if (!command.operation && command.state === 'COMMAND_STATE_UNSPECIFIED') throw new ApiException('UNKNOWN', 'The answer was empty.', grpc.status.UNKNOWN);
         return { ...command, connectionId, ...(orderType ? { orderType } : {}) };
       } catch (e) {
-        if (e instanceof ApiException && e.isRefusal) throw e;
+        if (e instanceof ApiException && (e.isRefusal || e.nothingSent)) throw e;
         throw new TradeOutcomeUnknownError(operation, clientRequestId, connectionId, ApiException.from(e), orderType);
       }
     });
   }
 
-  private async *stream(name: StreamReconnect['stream'], request: any, options: StreamOptions, id: string): AsyncGenerator<StreamEvent, void, undefined> {
-    const { signal, onReconnect } = options;
-    const method = name[0].toLowerCase() + name.slice(1);
-    const over = () => this.closed || signal?.aborted === true;
-    let waitMs = 500;
-    let attempt = 0;
-    while (!over()) {
-      const call: grpc.ClientReadableStream<any> = this.clients.SubscriptionService[method](request, this.metadata(id));
-      const abort = () => call.cancel();
-      call.on('error', () => { /* reported by the loop below */ });
-      signal?.addEventListener('abort', abort, { once: true });
-      this.openStreams.add(call);
-      const events = call[Symbol.asyncIterator]();
-      let silent = false;
-      let cause: ApiException;
-      try {
-        for (;;) {
-          // The watchdog counts only the time spent waiting for the service, not the time the caller needs for an event.
-          const watchdog = setTimeout(() => { silent = true; call.cancel(); }, this.streamSilenceMs);
-          let next: IteratorResult<any>;
-          try { next = await events.next(); } finally { clearTimeout(watchdog); }
-          if (over()) return;
-          if (next.done) break;
-          waitMs = 500;
-          attempt = 0;
-          yield decode<StreamEvent>('StreamEvent', next.value);
-          if (over()) return;
-        }
-        // The service ends streams normally when it is updated; the client is expected to subscribe again.
-        cause = new ApiException('STREAM_ENDED', 'STREAM_ENDED: the service ended the stream; subscribing again.', grpc.status.OK);
-      } catch (e: any) {
-        if (over()) return;
-        if (!silent && (!(e instanceof Error) || typeof (e as any).code !== 'number')) throw e;
-        cause = silent ? new ApiException('STREAM_SILENT', `STREAM_SILENT: no event for ${this.streamSilenceMs} ms; subscribing again.`, grpc.status.DEADLINE_EXCEEDED, e)
-          : ApiException.from(e);
-        if (!silent && !resubscribes(cause)) { cause.connectionId = id; throw cause; }
-      } finally {
-        this.openStreams.delete(call);
-        signal?.removeEventListener('abort', abort);
-        call.cancel();
-      }
-      attempt++;
-      notify(onReconnect, { stream: name, attempt, waitMs, cause });
-      const stop = new AbortController();
-      const end = () => stop.abort();
-      signal?.addEventListener('abort', end, { once: true });
-      this.closing.signal.addEventListener('abort', end, { once: true });
-      if (over()) end();
-      try { await sleep(waitMs, stop.signal); } catch { return; } finally {
-        signal?.removeEventListener('abort', end);
-        this.closing.signal.removeEventListener('abort', end);
-      }
-      waitMs = Math.min(waitMs * 2, 10_000);
+  private noteSent(key: string, connectionId: string): void {
+    let ids = this.#sentOn.get(key);
+    if (!ids) {
+      if (this.#sentOn.size >= 20_000) this.#sentOn.delete(this.#sentOn.keys().next().value!);
+      this.#sentOn.set(key, ids = new Set());
     }
+    ids.add(connectionId);
+  }
+
+  private stream(name: StreamName, request: any, options: StreamOptions): EventStream {
+    const lease = this.lease(options);
+    const method = name[0].toLowerCase() + name.slice(1);
+    const stream = new EventStream({
+      name, connectionId: lease.id, silenceMs: this.#streamSilenceMs, signal: options.signal, onReconnect: options.onReconnect,
+      open: () => this.#clients.SubscriptionService[method](request, this.metadata(lease.id)),
+      check: () => this.ready(lease),
+      settled: () => this.settled(lease),
+      ended: (s) => { this.#streams.delete(s); },
+    });
+    if (this.#closed) stream.stop(); else if (!options.signal?.aborted) this.#streams.set(stream, lease.id);
+    return stream;
   }
 }
 
+/** Text that can be sent as a header. */
+export const isHeader = (text: unknown): text is string => typeof text === 'string' && /^[\x21-\x7e]+$/.test(text);
+const canonical = (id: string): string => id.replace(/-/g, '').toLowerCase();
+const same = (a: string, b: string): boolean => canonical(a) === canonical(b);
+
 /** A new request id: 32 hexadecimal characters. */
 export function newRequestId(): string { return randomUUID().replace(/-/g, ''); }
-
-function resubscribes(e: ApiException): boolean {
-  if (e.statusCode === grpc.status.UNAVAILABLE || e.statusCode === grpc.status.RESOURCE_EXHAUSTED || RESUBSCRIBE.includes(e.code)) return true;
-  return !e.hasReason && (e.statusCode === grpc.status.INTERNAL || e.statusCode === grpc.status.UNKNOWN || e.statusCode === grpc.status.CANCELLED);
-}
-
-/** The caller's callback can never stop a stream. */
-function notify(callback: StreamOptions['onReconnect'], event: StreamReconnect): void {
-  try { Promise.resolve(callback?.(event)).catch(() => { /* ignored */ }); } catch { /* ignored */ }
-}
 
 function present<T>(data: T | undefined): T {
   if (data === undefined) throw new ApiException('EMPTY_REPLY', 'EMPTY_REPLY: the service answered without data.', grpc.status.INTERNAL);

@@ -12,7 +12,8 @@ Quantities are units, as decimal strings.
 - `buyStop(symbol, units, price, { stopLoss, takeProfit })`, `sellStop(...)`
 - `protect(positionId, { stopLoss, takeProfit })`: a value left out is not changed
 - `clearProtection(positionId, stopLoss = true, takeProfit = true)`: removes them
-- `close(positionId, units?)`: without units it reads the size of the position and closes all of it
+- `close(positionId, units)`: closes these units
+- `close(positionId)` or `close(positionId, 'all')`: reads the size of the position and closes ALL of it, also units that were there before your order
 - `closeAll(symbol?)`: one result per position, see [Trading safely](trading-safely.md)
 
 Every call takes `clientRequestId`, `signal`, `connectionId` and `timeoutMs` in its options (`closeAll` makes its own request ids).

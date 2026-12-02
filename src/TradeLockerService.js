@@ -47,16 +47,16 @@ const ms = (t) => (t instanceof Date ? String(t.getTime()) : t);
 const FINAL = [messages_1.CommandState.COMPLETED, messages_1.CommandState.REJECTED, messages_1.CommandState.EXPIRED_BEFORE_DISPATCH];
 class TradeLockerService {
     account;
-    lists = new Map();
+    #lists = new Map();
     constructor(account) {
         this.account = account;
         if (!account)
             throw new TypeError('account is required');
     }
-    /** The options with the connection id of this moment. */
-    pin(options) {
-        return { ...options, connectionId: options?.connectionId ?? this.account.id };
-    }
+    /** @internal The options with the connection of this moment. */
+    pin(options) { return this.account.pin(options); }
+    toJSON() { return { account: this.account }; }
+    [Symbol.for('nodejs.util.inspect.custom')]() { return `TradeLockerService ${JSON.stringify(this)}`; }
     /** Account balance, or undefined when not available. */
     async balance(options) { return (await this.account.accountSummary(options)).balance; }
     /** Account equity, or undefined when not available. */
@@ -85,8 +85,9 @@ class TradeLockerService {
         const pinned = this.pin(options);
         if (typeof what !== 'string' || what.trim() === '')
             throw new TypeError('the symbol is empty');
-        const kept = this.lists.get(pinned.connectionId);
-        let found = kept && find(kept.all);
+        // A list is valid for one Connect only: the same id can later belong to another account with other symbol ids.
+        const kept = this.#lists.get(pinned.connectionId);
+        let found = kept && kept.version === this.account.symbolsVersion(this.account.lease(pinned)) ? find(kept.all) : undefined;
         if (!found)
             found = find(await this.loadSymbols(pinned)); // a miss reads the list once (more)
         if (!found)
@@ -94,12 +95,13 @@ class TradeLockerService {
         return found;
     }
     async loadSymbols(options) {
+        const version = this.account.symbolsVersion(this.account.lease(options));
         const all = (await this.account.symbols(options)).instruments;
-        this.lists.delete(options.connectionId);
+        this.#lists.delete(options.connectionId);
         if (all.length) {
-            if (this.lists.size >= 50)
-                this.lists.delete(this.lists.keys().next().value);
-            this.lists.set(options.connectionId, { all });
+            if (this.#lists.size >= 50)
+                this.#lists.delete(this.#lists.keys().next().value);
+            this.#lists.set(options.connectionId, { all, version });
         }
         return all;
     }
@@ -156,14 +158,17 @@ class TradeLockerService {
      * Waits for the result of a trade. It only reads; it never sends a trade. It asks on the connection the trade was sent on, also through short
      * outages, until the state is COMPLETED, REJECTED or EXPIRED_BEFORE_DISPATCH, or until the time is over. Then it returns the last known
      * command, whose state may still be open: that is neither success nor failure. A resting limit or stop order stays SUBMITTED and is
-     * returned as soon as its order id is known.
+     * returned as soon as its order id is known. When you stop it (signal, `close()`), it throws TradeOutcomeUnknownError with the last known
+     * command in `command`. A request id that was used on several connections needs a `connectionId`: else AMBIGUOUS_REQUEST_ID.
      */
     async waitForResult(command, options = {}) {
         const ref = this.ref(command);
         const known = 'state' in command ? command : undefined;
-        if (known && FINAL.includes(known.state))
+        if (known && FINAL.includes(known.state)) {
+            stopped(ref, options.signal, known);
             return known;
-        const { last, error } = await this.poll(ref, options, undefined);
+        }
+        const { last, error } = await this.poll(ref, options, undefined, known);
         if (last)
             return last;
         if (known)
@@ -173,14 +178,18 @@ class TradeLockerService {
     /**
      * Asks what became of a trade whose answer was lost, or of a command that is not final. It only reads; it never sends the trade again, and it
      * asks on the connection the trade was sent on. Returns undefined when the service has no record of it there. That alone does not prove that
-     * nothing happened: check your positions. When the service cannot be reached in time it throws the original TradeOutcomeUnknownError again.
+     * nothing happened: check your positions. When the service cannot be reached in time, or when you stop it, it throws the original
+     * TradeOutcomeUnknownError again. When the service refuses the question, it throws a TradeOutcomeUnknownError with that reason as its cause.
      */
     async resolveOutcome(lost, options = {}) {
         const ref = this.ref(lost);
+        const noRecordMs = (0, sleep_1.duration)(options.noRecordMs ?? 4000, 'noRecordMs');
         const known = 'state' in lost ? lost : undefined;
-        if (known && FINAL.includes(known.state))
+        if (known && FINAL.includes(known.state)) {
+            stopped(ref, options.signal, known);
             return known;
-        const { last, noRecord, error } = await this.poll(ref, options, options.noRecordMs ?? 4000);
+        }
+        const { last, noRecord, error } = await this.poll(ref, options, noRecordMs, known, lost instanceof errors_1.TradeOutcomeUnknownError ? lost : undefined);
         if (last)
             return last;
         if (noRecord)
@@ -193,20 +202,32 @@ class TradeLockerService {
         if (!given || typeof given.operation !== 'string' || !given.operation || typeof given.clientRequestId !== 'string' || !given.clientRequestId) {
             throw new TypeError('give a Command, a TradeOutcomeUnknownError or { operation, clientRequestId }');
         }
-        return { operation: given.operation, clientRequestId: given.clientRequestId, connectionId: given.connectionId ?? this.account.id, orderType: given.orderType };
+        const { operation, clientRequestId, orderType } = given;
+        let connectionId = given.connectionId;
+        if (connectionId && !(0, TradeLockerAccount_1.isHeader)(connectionId))
+            throw new TypeError('connectionId must be printable text');
+        if (connectionId === undefined) {
+            const sent = this.account.sentOn(operation, clientRequestId);
+            if (sent.length > 1) {
+                throw new errors_1.ApiException('AMBIGUOUS_REQUEST_ID', `AMBIGUOUS_REQUEST_ID: ${clientRequestId} was used on ${sent.length} connections; give the connectionId.`, grpc.status.FAILED_PRECONDITION, undefined, true);
+            }
+            connectionId = sent[0] ?? this.account.id;
+        }
+        return { operation, clientRequestId, connectionId, orderType };
     }
-    async poll(ref, options, noRecordMs) {
-        const { signal, timeoutMs = 45000 } = options;
-        const until = Date.now() + timeoutMs;
+    async poll(ref, options, noRecordMs, known, lost) {
+        const { signal } = options;
+        const until = Date.now() + (0, sleep_1.duration)(options.timeoutMs ?? 45000, 'timeoutMs');
         let last, error, missingSince = 0, pause = 250;
         for (;;) {
             const left = until - Date.now();
             try {
                 const command = await this.account.getCommand(ref.operation, ref.clientRequestId, {
-                    signal, connectionId: ref.connectionId, timeoutMs: Math.min(this.account.callTimeoutMs, Math.max(left, 250)),
+                    signal, [TradeLockerAccount_1.LEASE]: { id: ref.connectionId, version: -1 }, timeoutMs: Math.min(this.account.callTimeoutMs, Math.max(left, 250)),
                 });
                 last = ref.orderType ? { ...command, orderType: ref.orderType } : command;
                 missingSince = 0;
+                stopped(ref, signal, last, lost);
                 if (FINAL.includes(last.state))
                     return { last };
                 const type = ref.orderType ?? last.confirmedOrder?.type;
@@ -214,47 +235,61 @@ class TradeLockerService {
                     return { last };
             }
             catch (e) {
-                if (!(e instanceof errors_1.ApiException) || signal?.aborted)
-                    throw e;
+                // The caller stopped, or something in this program went wrong: the trade was sent, so its id must not be lost.
+                if (!(e instanceof errors_1.ApiException) || e.nothingSent || signal?.aborted)
+                    throw unknown(ref, e, last ?? known, lost);
                 if (e.statusCode === grpc.status.NOT_FOUND && e.message === 'Command not found.') {
                     // The trade may still be on its way to the service, so one "no record" is not believed at once.
                     if (noRecordMs === undefined)
-                        throw e;
+                        throw unknown(ref, e, last ?? known, lost);
                     missingSince ||= Date.now();
                     if (Date.now() - missingSince >= noRecordMs)
                         return { last, noRecord: true };
                 }
                 else {
                     missingSince = 0;
-                    if (e.isRefusal && e.code !== 'RATE_LIMITED')
-                        throw e;
+                    // The QUESTION was refused, not the trade: the outcome stays unknown, with the reason as its cause.
+                    if (e.isRefusal && e.code !== 'RATE_LIMITED') {
+                        const refused = new errors_1.TradeOutcomeUnknownError(ref.operation, ref.clientRequestId, ref.connectionId, e, ref.orderType);
+                        refused.command = last ?? known ?? lost?.command;
+                        throw refused;
+                    }
                 }
                 error = e;
             }
             if (Date.now() + pause >= until)
                 return { last, noRecord: missingSince > 0 && !last, error };
-            await (0, sleep_1.sleep)(pause, signal);
+            try {
+                await (0, sleep_1.sleep)(pause, signal);
+            }
+            catch (e) {
+                throw unknown(ref, e, last ?? known, lost);
+            }
             pause = Math.min(pause * 1.5, 2000);
         }
     }
     /**
      * Buys or sells at market, waits for the result and looks for the position: by the position id of the command, else by comparing the positions
-     * before and after. No position found means: nothing was filled, or it is not visible yet. Sent exactly once.
-     * When the answer is lost it asks what happened; only when that stays unknown it throws TradeOutcomeUnknownError.
+     * before and after. No position found means: nothing was filled, or it is not visible yet. On a netting account the order can change an older
+     * position: then `kind` is `existing` and `filled` says how many units this order added. Sent exactly once.
+     * When the answer is lost it asks what happened; only when that stays unknown it throws TradeOutcomeUnknownError. Stopping it (signal,
+     * `close()`) after the order was sent throws TradeOutcomeUnknownError too, with the last known command in `command`.
      */
     async marketAndWait(side, symbol, quantity, options = {}) {
-        const { clientRequestId: given, waitMs = 45000, ...call } = options;
+        const { clientRequestId: given, waitMs, ...call } = options;
         const clientRequestId = given || (0, TradeLockerAccount_1.newRequestId)();
         const pinned = this.pin(call);
-        const wait = { signal: pinned.signal, timeoutMs: waitMs };
-        (0, codec_1.positiveText)(quantity, 'quantity');
-        const before = await (0, errors_1.tagged)(clientRequestId, pinned.connectionId, async () => this.positions(symbol, pinned));
+        const wait = { signal: pinned.signal, timeoutMs: (0, sleep_1.duration)(waitMs ?? 45000, 'waitMs') };
+        const before = await (0, errors_1.tagged)(clientRequestId, pinned.connectionId, async () => {
+            (0, codec_1.positiveText)(quantity, 'quantity');
+            return this.positions(symbol, pinned);
+        });
         let command;
         try {
             command = await this.order({ symbol, side, type: 'market', quantity, clientRequestId }, pinned);
         }
         catch (e) {
-            if (!(e instanceof errors_1.TradeOutcomeUnknownError))
+            if (!(e instanceof errors_1.TradeOutcomeUnknownError) || pinned.signal?.aborted)
                 throw e;
             try {
                 command = await this.resolveOutcome(e, wait);
@@ -265,23 +300,28 @@ class TradeLockerService {
             if (!command)
                 throw e;
         }
+        const ref = { operation: 'OrderSend', clientRequestId, connectionId: pinned.connectionId, orderType: 'market' };
         try {
             command = await this.waitForResult(command, wait);
         }
         catch (e) {
-            return { command, positionsError: e };
+            throw unknown(ref, e, command);
         }
         if (command.state === messages_1.CommandState.REJECTED || command.state === messages_1.CommandState.EXPIRED_BEFORE_DISPATCH)
             return { command };
         const until = Date.now() + 5000;
         for (;;) {
             try {
-                const position = opened(command, side, before, await this.positions(symbol, pinned));
-                if (position)
-                    return { command, position };
+                const timeoutMs = Math.min(this.account.callTimeoutMs, Math.max(until - Date.now(), 1000));
+                const found = changed(command, side, before, await this.positions(symbol, { ...pinned, timeoutMs }));
+                stopped(ref, pinned.signal, command);
+                if (found)
+                    return { command, ...found };
             }
             catch (e) {
-                if (Date.now() >= until || pinned.signal?.aborted || (e instanceof errors_1.ApiException && e.isRefusal))
+                if (!(e instanceof errors_1.ApiException) || e.nothingSent || pinned.signal?.aborted)
+                    throw unknown(ref, e, command);
+                if (Date.now() >= until || e.isRefusal)
                     return { command, positionsError: e };
             }
             if (Date.now() >= until)
@@ -290,20 +330,51 @@ class TradeLockerService {
                 await (0, sleep_1.sleep)(500, pinned.signal);
             }
             catch (e) {
-                return { command, positionsError: e };
+                throw unknown(ref, e, command);
             }
         }
     }
 }
 exports.TradeLockerService = TradeLockerService;
-function opened(command, side, before, after) {
+/** A helper that has sent a trade was stopped: the stop is never swallowed, and the request id is never lost. */
+function unknown(ref, cause, command, lost) {
+    const e = lost ?? (cause instanceof errors_1.TradeOutcomeUnknownError ? cause : new errors_1.TradeOutcomeUnknownError(ref.operation, ref.clientRequestId, ref.connectionId, errors_1.ApiException.from(cause), ref.orderType));
+    e.command ??= command;
+    return e;
+}
+function stopped(ref, signal, command, lost) {
+    if (signal?.aborted)
+        throw unknown(ref, (0, sleep_1.cancelled)(), command, lost);
+}
+function changed(command, side, before, after) {
+    const old = new Map(before.map((p) => [p.id, p]));
+    let position;
     if (command.positionId)
-        return after.find((p) => p.id === command.positionId);
-    const old = new Map(before.map((p) => [p.id, p.quantity]));
-    const mine = after.filter((p) => p.side === side);
-    const fresh = mine.filter((p) => !old.has(p.id));
-    if (fresh.length)
-        return fresh.length === 1 ? fresh[0] : undefined;
-    const grown = mine.filter((p) => old.get(p.id) !== p.quantity);
-    return grown.length === 1 ? grown[0] : undefined;
+        position = after.find((p) => p.id === command.positionId);
+    else {
+        const fresh = after.filter((p) => p.side === side && !old.has(p.id));
+        const others = after.filter((p) => old.has(p.id) && (old.get(p.id).quantity !== p.quantity || old.get(p.id).side !== p.side));
+        if (fresh.length + others.length === 1)
+            position = fresh[0] ?? others[0];
+    }
+    if (!position)
+        return undefined;
+    const was = old.get(position.id);
+    if (!was)
+        return { position, kind: 'new', ...(position.side === side && position.quantity !== undefined ? { filled: position.quantity } : {}) };
+    const filled = position.side === side && was.side === side ? subtract(position.quantity, was.quantity) : undefined;
+    return { position, kind: 'existing', ...(filled === undefined ? {} : { filled }) };
+}
+/** a - b as exact decimal text, or undefined when it is not greater than zero or not known. */
+function subtract(a, b) {
+    if (a === undefined || b === undefined || !/^\d+(\.\d+)?$/.test(a) || !/^\d+(\.\d+)?$/.test(b))
+        return undefined;
+    const places = Math.max(...[a, b].map((t) => t.split('.')[1]?.length ?? 0));
+    const whole = (t) => { const [i, f = ''] = t.split('.'); return BigInt(i + f.padEnd(places, '0')); };
+    const d = whole(a) - whole(b);
+    if (d <= 0n)
+        return undefined;
+    const digits = d.toString().padStart(places + 1, '0');
+    const text = places ? `${digits.slice(0, -places)}.${digits.slice(-places)}`.replace(/\.?0+$/, '') : digits;
+    return text;
 }

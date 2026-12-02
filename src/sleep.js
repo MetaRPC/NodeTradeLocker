@@ -33,20 +33,30 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.cancelled = void 0;
+exports.cancelled = cancelled;
+exports.duration = duration;
 exports.sleep = sleep;
 const grpc = __importStar(require("@grpc/grpc-js"));
 const errors_1 = require("./errors");
-const cancelled = () => new errors_1.ApiException('CANCELLED', 'The call was cancelled by the caller.', grpc.status.CANCELLED);
-exports.cancelled = cancelled;
+function cancelled() {
+    const e = new errors_1.ApiException('CANCELLED', 'The call was cancelled by the caller.', grpc.status.CANCELLED);
+    e.nothingSent = true;
+    return e;
+}
+/** A time in milliseconds: more than 0 and at most 2147483647 (about 24 days, the limit of a Node.js timer). */
+function duration(value, name) {
+    if (typeof value !== 'number' || !(value > 0) || value > 2147483647)
+        throw new RangeError(`${name} must be a number of milliseconds from 1 to 2147483647`);
+    return value;
+}
 /** Waits; rejects with CANCELLED when the signal is aborted. */
 function sleep(ms, signal) {
     return new Promise((resolve, reject) => {
         if (signal?.aborted)
-            return reject((0, exports.cancelled)());
+            return reject(cancelled());
         const done = () => { signal?.removeEventListener('abort', stop); resolve(); };
         const timer = setTimeout(done, ms);
-        const stop = () => { clearTimeout(timer); reject((0, exports.cancelled)()); };
+        const stop = () => { clearTimeout(timer); reject(cancelled()); };
         signal?.addEventListener('abort', stop, { once: true });
     });
 }

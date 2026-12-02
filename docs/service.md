@@ -11,7 +11,7 @@ const service = new TradeLockerService(account);
 - `positions(symbol?)`: open positions
 - `history(from, to, limit = 1000)`, `bars(symbol, period, from, to, limit = 1000)`: times as `Date`, string or bigint
 - `order({ symbol, side, type, quantity, price, stopLoss, takeProfit, clientRequestId })`: sent exactly once
-- `marketAndWait(side, symbol, quantity)`: `{ command, position, positionsError }`, see [Trading safely](trading-safely.md)
+- `marketAndWait(side, symbol, quantity)`: `{ command, position, kind, filled, positionsError }`, see [Trading safely](trading-safely.md)
 - `waitForResult(command, { timeoutMs = 45000 })`: asks until the state is final; returns the last known command
 - `resolveOutcome(errorOrCommand, { timeoutMs = 45000 })`: what became of a trade whose answer was lost; `undefined` = no record, check your positions
 

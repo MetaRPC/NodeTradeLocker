@@ -13,6 +13,8 @@
 - `message`: the text from the service
 - `clientRequestId` and `connectionId`: on errors of trading calls
 - `isRefusal`: true when the service really refused the call
+- `nothingSent`: true when the SDK stopped before anything was sent
+- `command`, `results`: what was known when you stopped a helper
 - `cause`: the original error
 
 A refused trade is not an exception. It is a normal `Command` with `state` `REJECTED` and an `errorCode`.
@@ -43,6 +45,8 @@ A refused trade is not an exception. It is a normal `Command` with `state` `REJE
 | `RECONNECT_UNSUPPORTED` | the provider cannot rebuild its link |
 | `TRADE_OUTCOME_UNKNOWN` | see [Trading safely](trading-safely.md) |
 | `STREAM_ENDED`, `STREAM_SILENT` | only in `onReconnect`: the stream is opened again |
+| `CONNECTION_CHANGED` | the connection was closed, or its id now belongs to another account; nothing was sent |
+| `AMBIGUOUS_REQUEST_ID` | this request id was used on several connections: give the `connectionId` |
 | `CLIENT_CLOSED`, `CANCELLED`, `EMPTY_REPLY` | made by the SDK |
 
 Other codes come from the broker as they are.
@@ -56,7 +60,7 @@ Other codes come from the broker as they are.
 | sign-in, connect, reconnect, disconnect | never |
 | streams | opened again, see [Streaming](streaming.md) |
 
-A call may take 30 seconds. Change it with the `callTimeoutMs` option, or `timeoutMs` for one call.
+A call may take 30 seconds. Change it with the `callTimeoutMs` option, or `timeoutMs` for one call. All times are milliseconds from 1 to 2147483647.
 
 ## Limits
 

@@ -29,7 +29,7 @@ async function rawServer(answer) {
 test('the channel never retries by itself and comes back soon after an outage', () => {
   const options = (channelOptions) => {
     const account = new TradeLockerAccount({ apiKey: 'key-1', channelOptions });
-    const seen = account.channel.internalChannel.getOptions();
+    const seen = account.grpcChannel.internalChannel.getOptions();
     account.close();
     return seen;
   };
@@ -169,3 +169,17 @@ for (const [what, answer] of Object.entries(LOST)) {
     } finally { account.close(); raw.stop(); }
   });
 }
+
+test('a Connect that the network cut off is never taken for a refusal', async () => {
+  for (const [what, answer] of Object.entries(LOST)) {
+    const raw = await rawServer(answer);
+    const account = new TradeLockerAccount({ apiKey: 'key-1', grpcServer: raw.url, callTimeoutMs: 3000 });
+    try {
+      let e;
+      try { await account.connect('42', 'grant-1'); } catch (x) { e = x; }
+      assert.ok(e, what);
+      assert.deepEqual(account.connectionIds, [e.connectionId], `${what}: ${e.code}`);
+      assert.equal(raw.requests.length, 1, what);
+    } finally { account.close(); raw.stop(); }
+  }
+});

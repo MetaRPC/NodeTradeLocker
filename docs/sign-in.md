@@ -36,8 +36,13 @@ await account.connect(chosen.accountId); // let the user choose; the list can be
 
 - A sign-in gives a grant. The account object keeps it in `grantId`. With it you can connect again without a new sign-in: `connect(accountId, grantId)`.
 - `connect` opens one account and sets `id`. The SDK makes a new GUID for every `connect`. Give your own `id` to the constructor to use the same connection on every run. Then `connectByToken()` checks it without a new sign-in.
-- **Connecting again does not close the earlier connection.** `connectionIds` lists every connection that is still open. `disconnect(connectionId)` closes one.
-- When the answer to `connect` is lost, the error's `connectionId` is the id that was tried. Repeat safely with `connect(accountId, grantId, { connectionId })`, or pass it to `disconnect`.
+- **Connecting again does not close the earlier connection.** `connectionIds` lists every connection that is or may be open. `disconnect(connectionId)` closes one, `disconnectAll()` closes all.
+- `disconnectAll()` also tries the `id` you gave to the constructor. It the ids that could not be closed. They may still be open and billed. A connection that is already closed counts as done.
+- When the answer to `connect` is lost the connection may exist. Its id stays in `connectionIds`, and the next `connect` to the same account uses it again, which is safe. The error's `connectionId` is that id.
+- A signal on `connect` only stops the waiting. The call itself is never cancelled, because the service could finish it after your disconnect. `disconnectAll` waits for it and closes what it opened.
+- After an unclear `connect`, "not found" is believed only after 5 seconds, because the service may still be opening the connection. So `disconnectAll` can take a moment.
+- `disconnect` and `disconnectAll` take at most 10 seconds per connection and no signal, so they also work while your program is being stopped.
+- Do not use one connection id for two accounts at the same time. After `disconnect` you may. What was started before then ends with `CONNECTION_CHANGED`. While a `connect` to another account runs on an id, other calls on that id wait for it.
 - `reconnect()` repairs the broker link. `disconnect()` closes the connection. Positions and orders stay at the broker.
 - Sign-in, `connect`, `reconnect` and `disconnect` are not retried.
 
@@ -46,7 +51,26 @@ try {
   await account.connect(chosen.accountId);
   // ...
 } finally {
-  for (const id of account.connectionIds) await account.disconnect(id);
+  const failed = await account.disconnectAll();
+  if (failed.length) console.error('May still be open and billed:', failed);
   account.close();
 }
 ```
+
+## Ctrl+C
+
+Node.js ends at once on Ctrl+C and skips `finally`. Add a handler, pass its signal to your calls, and let `finally` disconnect:
+
+```ts
+const stop = new AbortController();
+for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(name, () => stop.abort());
+for (const out of [process.stdout, process.stderr]) out.on('error', () => stop.abort()); // broken output, for example `| head`
+```
+
+An error that nobody catches (also in a callback or a promise) ends Node.js without disconnecting. Catch errors in your own code.
+
+[examples/connection.js](https://github.com/MetaRPC/NodeTradeLocker/blob/main/examples/connection.js) shows the whole pattern.
+
+## Logs
+
+Printing an account, service, sugar, stream, sign-in or error never shows the API key, the sign-in state or a full connection id. A `Command`, a `CloseResult`, the reply of `connect` and `error.toPlain()` do hold the connection id: keep them out of logs of a trial, because everybody who knows a trial id can use it.

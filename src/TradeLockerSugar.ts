@@ -5,6 +5,8 @@
 import * as grpc from '@grpc/grpc-js';
 import { onlyKeys } from './codec';
 import { ApiException, TradeOutcomeUnknownError, tagged } from './errors';
+import type { CloseResult } from './errors';
+import { cancelled } from './sleep';
 import { TradeLockerAccount, newRequestId } from './TradeLockerAccount';
 import type { CallOptions } from './TradeLockerAccount';
 import { TradeLockerService } from './TradeLockerService';
@@ -27,21 +29,6 @@ export interface MarketWaitOptions extends TradeOptions {
   waitMs?: number;
 }
 
-/** What became of one position in `closeAll`. */
-export interface CloseResult {
-  positionId: string;
-  /** The id of the close. Use it with `getCommand('PositionClose', clientRequestId)`. */
-  clientRequestId: string;
-  /** The connection the close belongs to. */
-  connectionId: string;
-  /** False: nothing was sent for this position, because an earlier close had an unknown outcome. */
-  attempted: boolean;
-  /** The answer. Check its `state`: REJECTED means that the position is still open. */
-  command?: Command;
-  /** The error. A TradeOutcomeUnknownError means that the position may or may not be closed. */
-  error?: unknown;
-}
-
 const CALL = ['signal', 'connectionId', 'timeoutMs'];
 const TRADE = [...CALL, 'clientRequestId'];
 const PENDING = [...TRADE, 'stopLoss', 'takeProfit'];
@@ -53,6 +40,9 @@ export class TradeLockerSugar {
   constructor(serviceOrAccount: TradeLockerService | TradeLockerAccount) {
     this.service = serviceOrAccount instanceof TradeLockerService ? serviceOrAccount : new TradeLockerService(serviceOrAccount);
   }
+
+  toJSON(): unknown { return { service: this.service }; }
+  [Symbol.for('nodejs.util.inspect.custom')](): string { return `TradeLockerSugar ${JSON.stringify(this)}`; }
 
   /** Buys at market. */
   async buyMarket(symbol: string, units: string, options: TradeOptions = {}): Promise<Command> { return this.market('buy', symbol, units, options); }
@@ -100,8 +90,13 @@ export class TradeLockerSugar {
     return this.service.account.positionModify(request, call);
   }
 
-  /** Closes a position, or part of it when `units` is given. Without `units` it first reads the size of the position and then closes all of it. */
-  async close(positionId: string, units?: string, options: TradeOptions = {}): Promise<Command> {
+  /**
+   * Closes a position, or part of it when `units` is given. `close(id)` (or `close(id, 'all')`) first reads the size of the position and then closes
+   * ALL of it, on a netting account also units that were there before your order. An undefined `units` is refused, so that an unknown size can
+   * never mean "everything".
+   */
+  async close(positionId: string, units: string | 'all' = 'all', options: TradeOptions = {}): Promise<Command> {
+    if (arguments.length > 1 && (arguments[1] === undefined || arguments[1] === null)) throw new TypeError("units is not known. To close all of the position use close(id) or close(id, 'all').");
     onlyKeys(options, TRADE, 'options');
     const { clientRequestId: given, ...call } = options;
     const pinned = this.service.pin(call);
@@ -109,7 +104,7 @@ export class TradeLockerSugar {
     if (typeof positionId !== 'string' || positionId.trim() === '') throw new TypeError('the position id is empty');
     return tagged(clientRequestId, pinned.connectionId, async () => {
       let quantity: string | undefined = units;
-      if (quantity === undefined || quantity === null) {
+      if (quantity === 'all') {
         quantity = (await this.service.positions(undefined, pinned)).find((p) => p.id === positionId)?.quantity;
         if (quantity === undefined) throw new ApiException('POSITION_NOT_FOUND', 'POSITION_NOT_FOUND: ' + positionId, grpc.status.NOT_FOUND, undefined, true);
       }
@@ -118,26 +113,39 @@ export class TradeLockerSugar {
   }
 
   /**
-   * Closes every open position (of one symbol when given), one after another, and returns one result per position. It stops sending after an
-   * unknown outcome (a lost answer or the state EXECUTION_UNKNOWN); the rest is reported with `attempted: false`. It sends at most one close per
-   * position and does not throw once the positions are known: look at `command.state` and `error` of every result.
+   * Closes every open position (of one symbol when given), one after another, and returns one result per position. It sends at most one close per
+   * position. It stops sending after an unknown outcome (a lost answer or the state EXECUTION_UNKNOWN); the rest is reported with
+   * `attempted: false`. Look at `command.state` and `error` of every result: an error does not throw.
+   * Only when you stop it (signal, `close()` of the account) it throws, with the results so far in `results` of the error: TradeOutcomeUnknownError
+   * when a close was sent, else an ApiException.
    */
   async closeAll(symbol?: string, options: CallOptions = {}): Promise<CloseResult[]> {
     onlyKeys(options, CALL, 'options');
     const pinned = this.service.pin(options);
-    const results: CloseResult[] = [];
-    let unknown = false;
-    for (const p of await this.service.positions(symbol, pinned)) {
-      const result: CloseResult = { positionId: p.id, clientRequestId: newRequestId(), connectionId: pinned.connectionId, attempted: !unknown && !pinned.signal?.aborted };
-      results.push(result);
-      if (!result.attempted) continue;
+    const { connectionId, signal } = pinned;
+    const positions = await this.service.positions(symbol, pinned);
+    const results: CloseResult[] = positions.map((p) => ({ positionId: p.id, clientRequestId: newRequestId(), connectionId, attempted: false }));
+    let stop: ApiException | undefined;
+    for (const [i, result] of results.entries()) {
+      if (signal?.aborted) { stop = cancelled(); break; }
       try {
-        result.command = await this.service.account.positionClose({ positionId: p.id, quantity: p.quantity as string, clientRequestId: result.clientRequestId }, pinned);
-        unknown = result.command.state === CommandState.EXECUTION_UNKNOWN;
+        result.attempted = true;
+        result.command = await this.service.account.positionClose({ positionId: result.positionId, quantity: positions[i].quantity as string, clientRequestId: result.clientRequestId }, pinned);
+        if (result.command.state === CommandState.EXECUTION_UNKNOWN) break;
       } catch (e) {
         result.error = e;
-        unknown = e instanceof TradeOutcomeUnknownError;
+        if (e instanceof TradeOutcomeUnknownError) break;
+        if (!(e instanceof ApiException) || e.nothingSent) result.attempted = false;
+        if (e instanceof ApiException && e.nothingSent) { stop = e; break; } // closed, cancelled, or the connection changed: the rest would end the same way
       }
+    }
+    if (signal?.aborted) stop ??= cancelled();
+    if (stop) {
+      const last = results.filter((r) => r.attempted).pop();
+      const e = last ? (last.error instanceof TradeOutcomeUnknownError ? last.error : new TradeOutcomeUnknownError('PositionClose', last.clientRequestId, connectionId, stop)) : stop;
+      e.command ??= last?.command;
+      e.results = results;
+      throw e;
     }
     return results;
   }

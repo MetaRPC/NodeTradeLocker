@@ -5,6 +5,7 @@
     "lib": ["ES2022"],
     "types": ["node"],
     "declaration": true,
+    "stripInternal": true,
     "strict": true,
     "newLine": "lf",
     "esModuleInterop": true,

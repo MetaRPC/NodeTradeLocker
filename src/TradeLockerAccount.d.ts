@@ -1,6 +1,7 @@
 import * as grpc from '@grpc/grpc-js';
-import { ApiException } from './errors';
-import type { AccountSummaryReply, AuthenticationReply, AuthenticationRequest, BarsReply, BarsRequest, CancelOrderRequest, CapabilitiesReply, ClosePositionRequest, Command, ConnectionData, HistoryReply, HistoryRequest, Instrument, InstrumentsReply, JournalReply, ModifyOrderRequest, ModifyPositionRequest, PlaceOrderRequest, ProviderAccount, Quote, ReconnectData, RequiredMarginReply, RequiredMarginRequest, Snapshot, StreamEvent } from './messages';
+import { EventStream } from './stream';
+import type { StreamReconnect } from './stream';
+import type { AccountSummaryReply, AuthenticationReply, AuthenticationRequest, BarsReply, BarsRequest, CancelOrderRequest, CapabilitiesReply, ClosePositionRequest, Command, ConnectionData, HistoryReply, HistoryRequest, Instrument, InstrumentsReply, JournalReply, ModifyOrderRequest, ModifyPositionRequest, PlaceOrderRequest, ProviderAccount, Quote, ReconnectData, RequiredMarginReply, RequiredMarginRequest, Snapshot } from './messages';
 /** The generated gRPC clients (package/tradelocker_grpc_pb.js). */
 export declare const grpcPb: any;
 export interface TradeLockerAccountOptions {
@@ -12,29 +13,18 @@ export interface TradeLockerAccountOptions {
     id?: string;
     /** Time limit of one ordinary call in milliseconds. Default 30000. */
     callTimeoutMs?: number;
-    /** A stream without any event for this long is opened again. Default 45000. */
+    /** A stream without any event for this many milliseconds is opened again. Default 45000, at most 2147483647. */
     streamSilenceMs?: number;
     /** Extra grpc-js channel options. The options that switch off automatic retries cannot be overridden. */
     channelOptions?: grpc.ChannelOptions;
 }
 export interface CallOptions {
-    /** Cancels the call. A cancelled trading call that was already sent throws TradeOutcomeUnknownError. */
+    /** Cancels the call. A trading call or helper that has already sent a trade then throws TradeOutcomeUnknownError. */
     signal?: AbortSignal;
     /** The connection to use. Default: the connection of the account object at the moment of the call. */
     connectionId?: string;
     /** Time limit of this call in milliseconds. Default: `callTimeoutMs` of the account. */
     timeoutMs?: number;
-}
-/** Tells you that a stream was lost, or ended by the service (code STREAM_ENDED), and is opened again. */
-export interface StreamReconnect {
-    /** Which stream. */
-    stream: 'OnQuotes' | 'OnTrade' | 'OnAccount';
-    /** 1 for the first lost connection since the last event. */
-    attempt: number;
-    /** Milliseconds until the next try. */
-    waitMs: number;
-    /** Why the stream ended. The code is STREAM_ENDED after a normal end and STREAM_SILENT when no event arrived for too long. */
-    cause: ApiException;
 }
 export interface StreamOptions {
     /** Ends the stream quietly. */
@@ -51,31 +41,24 @@ export interface StreamOptions {
  * An open connection is billed until `disconnect`; `close` and the end of the program do not stop it.
  */
 export declare class TradeLockerAccount {
+    #private;
     /** Production gRPC endpoint. */
     static readonly DEFAULT_SERVER = "tl.mrpc.pro:443";
     /** The gRPC endpoint this account talks to ("host:port"). */
     readonly grpcServer: string;
     /** The MetaRPC API key in use. */
-    readonly apiKey: string;
+    get apiKey(): string;
     /** Time limit of one ordinary call in milliseconds. */
-    callTimeoutMs: number;
-    private connection;
-    private readonly givenId;
-    private readonly opened;
-    private grant;
-    private providerAccounts;
-    private readonly secure;
-    private readonly streamSilenceMs;
-    private readonly channel;
-    private readonly clients;
-    private readonly openStreams;
-    private closed;
-    private readonly closing;
+    get callTimeoutMs(): number;
+    set callTimeoutMs(value: number);
     /** Creates the client. No network call is made. */
     constructor(options?: TradeLockerAccountOptions);
     /** The current connection id. Set by `connect`; pass a GUID to the constructor to keep the same id on every run. */
     get id(): string;
-    /** Every connection this object opened and did not disconnect, oldest first. Each one is billed until `disconnect(connectionId)`. */
+    /**
+     * Every connection this object opened, or may have opened when the answer to `connect` was lost, and did not disconnect, oldest first.
+     * Each one is billed until it is disconnected: see `disconnectAll`.
+     */
     get connectionIds(): readonly string[];
     /** True without an own API key: about 15 minutes, 3 connections per sign-in, and the service chooses the connection ids. */
     get isTrial(): boolean;
@@ -83,23 +66,47 @@ export declare class TradeLockerAccount {
     get grantId(): string;
     /** The broker accounts the last sign-in returned. */
     get accounts(): readonly ProviderAccount[];
+    /** What printing and JSON show: never the key, the grant or a connection id in full. */
+    toJSON(): unknown;
     /** Signs in with the TradeLocker e-mail, password and broker server. The password is sent once and not kept by this class. */
     authenticateWithPassword(email: string, password: string, server: string, options?: CallOptions): Promise<AuthenticationReply>;
     /** The raw sign-in call. Fills `grantId` and `accounts`. Not retried. */
     authenticate(request: AuthenticationRequest, options?: CallOptions): Promise<AuthenticationReply>;
     /**
      * Opens one account of the grant. Fills `id`. Not retried, and it does not close an earlier connection (see `connectionIds`).
-     * When the answer is lost, the error's `connectionId` is the id that was tried. Give it as `connectionId` option to repeat the call safely,
-     * or pass it to `disconnect`.
+     * When the answer is lost the connection may be open and billed: its id stays in `connectionIds`, and the next `connect` to the same account
+     * uses the same id again, which is safe. The error's `connectionId` is the id that was tried. A signal only stops the waiting: the call goes on,
+     * and `disconnectAll` waits for it and closes what it opened.
      */
     connect(accountId: string, grantId?: string, options?: CallOptions): Promise<ConnectionData>;
+    /** The Connect call itself. It does its bookkeeping also when nobody waits for it any more. */
+    private openConnection;
+    /** Stops waiting when the caller aborts; the call goes on. */
+    private unlessAborted;
     /** Checks the connection named by `id` without opening a new one. */
     connectByToken(options?: CallOptions): Promise<ConnectionData>;
     /** Repairs the broker link of the connection. Nothing is sent to the market. Not retried. */
     reconnect(force?: boolean, options?: CallOptions): Promise<ReconnectData>;
-    /** Closes a connection (default: the current one) and ends its billing. Open positions and orders stay at the broker. Not retried. */
-    disconnect(connectionId?: string, options?: CallOptions): Promise<void>;
+    /**
+     * Closes a connection (default: the current one) and ends its billing. Open positions and orders stay at the broker. Not retried.
+     * It takes at most 10 seconds and cannot be cancelled, so that it also works while your program is being stopped.
+     */
+    disconnect(connectionId?: string, options?: {
+        timeoutMs?: number;
+    }): Promise<void>;
+    /**
+     * Closes every connection of `connectionIds` and the current one, all at the same time, and ends their billing. A connection that is already
+     * closed counts as done. It does not throw: it returns the ids that could not be closed. Those may still be open and billed.
+     */
+    disconnectAll(options?: {
+        timeoutMs?: number;
+    }): Promise<string[]>;
     private remember;
+    private forget;
+    /** After a Connect: symbol lists start again; what was started on another account under this id must not go on. */
+    private renew;
+    private recheckStreams;
+    private state;
     /** What this deployment supports. Needs no connection. */
     getCapabilities(options?: CallOptions): Promise<CapabilitiesReply>;
     /** Balance, equity, margin and profit. A missing value means "not available", never zero. */
@@ -135,28 +142,38 @@ export declare class TradeLockerAccount {
     positionClose(request: ClosePositionRequest, options?: CallOptions): Promise<Command>;
     /** Changes the stop loss or take profit of a position. */
     positionModify(request: ModifyPositionRequest, options?: CallOptions): Promise<Command>;
-    /** Live quotes of 1 to 20 symbols. Subscribes again when the service ends the stream; event sequence numbers then start again. */
-    onQuotes(symbolIds: readonly string[], options?: StreamOptions): AsyncGenerator<StreamEvent, void, undefined>;
+    /**
+     * Live quotes of 1 to 20 symbols. Subscribes again when the service ends the stream; event sequence numbers then start again.
+     * When your loop is slow you get the newest quote of every symbol, not old ones.
+     */
+    onQuotes(symbolIds: readonly string[], options?: StreamOptions): EventStream;
     /**
      * Positions and orders. Every event is the full list. It comes on every change and is repeated while nothing changes (about 10 times a second
-     * on TradeLocker, about once a second on cTrader). Compare it with the previous list to find changes.
+     * on TradeLocker, about once a second on cTrader). Compare it with the previous list to find changes. When your loop is slow you get the newest list.
      */
-    onTrade(options?: StreamOptions): AsyncGenerator<StreamEvent, void, undefined>;
-    /** Account figures, at least once a second. */
-    onAccount(options?: StreamOptions): AsyncGenerator<StreamEvent, void, undefined>;
+    onTrade(options?: StreamOptions): EventStream;
+    /** Account figures, at least once a second. When your loop is slow you get the newest figures. */
+    onAccount(options?: StreamOptions): EventStream;
     /** Closes the network channel and ends running streams quietly. It does not disconnect the account and does not stop billing; call `disconnect` for that. */
     close(): void;
-    private using;
     private metadata;
     /** Throws when nothing may be sent any more. */
     private ready;
+    /**
+     * While a Connect to another account is running on this id, nobody knows whose id it is. Wait for its end: after a refusal the call goes on, else
+     * `ready` refuses it.
+     */
+    private settled;
     /** Sends one unary call exactly once. */
     private once;
     /** Up to three tries on UNAVAILABLE, all on the same connection. Only for calls that change nothing. */
     private read;
     /** A trading call: one send, and an error that says so when the answer is lost. */
     private trade;
+    private noteSent;
     private stream;
 }
+/** Text that can be sent as a header. */
+export declare const isHeader: (text: unknown) => text is string;
 /** A new request id: 32 hexadecimal characters. */
 export declare function newRequestId(): string;

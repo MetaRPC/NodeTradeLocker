@@ -20,7 +20,7 @@ Properties: `id`, `connectionIds`, `grantId`, `accounts`, `apiKey`, `isTrial`, `
 
 - `authenticateWithPassword(email, password, server)`
 - `authenticate(request)`: the raw call
-- `connect(accountId, grantId?)`, `connectByToken()`, `reconnect(force?)`, `disconnect(connectionId?)`
+- `connect(accountId, grantId?)`, `connectByToken()`, `reconnect(force?)`, `disconnect(connectionId?)`, `disconnectAll()`
 - `close()`: closes the network channel; it does not disconnect
 
 ## Reads

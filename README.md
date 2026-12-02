@@ -6,7 +6,7 @@ Read accounts, stream prices and trade on TradeLocker from any Node.js app. You 
 
 > **Demo accounts only for now.** The production service currently accepts TradeLocker demo accounts, not live ones.
 
-> **An open connection costs money until you disconnect it.** The first hour is the minimum. Closing your program, `close()` or a crash does not stop it. Put `disconnect()` in a `finally` block.
+> **An open connection costs money until you disconnect it.** The first hour is the minimum. Closing your program, `close()` or a crash does not stop it. Call `disconnectAll()` in a `finally` block.
 
 ## Install
 
@@ -23,24 +23,32 @@ const readline = require('node:readline/promises');
 const { TradeLockerAccount } = require('@metarpc/nodetradelocker');
 
 async function main() {
+  // Without a handler, Ctrl+C ends Node.js at once: `finally` is skipped and the connection stays open and billed.
+  const stop = new AbortController();
+  const { signal } = stop;
+  for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(name, () => stop.abort());
+  for (const out of [process.stdout, process.stderr]) out.on('error', () => stop.abort()); // broken output, for example `| head`
+
   // Get your API key at https://mrpc.pro/my
   const account = new TradeLockerAccount({ apiKey: 'your_mrpc_api_key' });
   try {
-    await account.authenticateWithPassword('you@example.com', 'your_password', 'YOUR-SERVER');
+    await account.authenticateWithPassword('you@example.com', 'your_password', 'YOUR-SERVER', { signal });
 
     // Show the accounts and let the user choose one
     if (account.accounts.length === 0) throw new Error('This sign-in has no accounts.');
     account.accounts.forEach((a, i) => console.log(i + 1, a.accountNumber, a.name, a.live ? 'LIVE' : 'demo'));
     const input = readline.createInterface({ input: process.stdin, output: process.stdout });
-    const chosen = account.accounts[Number(await input.question('Which account? ')) - 1];
-    input.close();
+    input.on('SIGINT', () => stop.abort()); // Ctrl+C while it asks
+    const answer = await input.question('Which account? ', { signal }).finally(() => input.close());
+    const chosen = account.accounts[Number(answer) - 1];
     if (!chosen || chosen.live) throw new Error('Choose a demo account.');
-    await account.connect(chosen.accountId);
+    await account.connect(chosen.accountId, undefined, { signal });
 
-    const summary = await account.accountSummary();
+    const summary = await account.accountSummary({ signal });
     console.log(summary.balance, summary.currency);
   } finally {
-    for (const id of account.connectionIds) await account.disconnect(id); // ends the billing
+    const failed = await account.disconnectAll(); // ends the billing
+    if (failed.length) console.error('These connections may still be open and billed:', failed);
     account.close();
   }
 }
@@ -60,6 +68,8 @@ Run the examples from a clone of this repository (run `npm install` first):
 They read `TRADELOCKER_EMAIL`, `TRADELOCKER_PASSWORD` and `TRADELOCKER_SERVER`.
 The API key comes from `MRPC_API_KEY`.
 
+**Ctrl+C** (and SIGTERM) stops an example at its next step, and it still disconnects. `trading.js` buys nothing when you press it before the buy. After the buy it tries once to close the position. It prints a warning when a position or a connection may still be open. Your own program needs such a handler too: Node.js skips `finally` on Ctrl+C. Windows can end a program without any signal (Task Manager); then nothing is closed.
+
 ## Trial
 
 Without a key the SDK uses `TRIAL`, and `account.isTrial` is true. A trial lasts about 15 minutes and allows 3 connections per sign-in. The service chooses the connection ids; keep them secret. Never trade unattended on a trial: when it ends you can no longer close positions through the API.
@@ -77,10 +87,12 @@ Without a key the SDK uses `TRIAL`, and `account.isTrial` is true. A trial lasts
 - **Quantities are units, not lots.** One standard lot of EURUSD is 100000 units.
 - **Money, prices and quantities are strings**, such as `'1000.5'`. The SDK refuses JavaScript numbers, because they cannot hold every decimal exactly. 64-bit integers are strings too; in requests you can also use `bigint`.
 - **A missing value means "not available", never zero.** It is `undefined`.
-- **A trading call is sent exactly once.** If its answer is lost you get `TradeOutcomeUnknownError`. Call `resolveOutcome` and check your positions. Do not send the order again blindly.
+- **A trading call is sent exactly once.** If its answer is lost, or you stop a helper after it sent a trade, you get `TradeOutcomeUnknownError`. Call `resolveOutcome` and check your positions. Do not send the order again blindly.
 - **`SUBMITTED` is not the end and `COMPLETED` does not mean "fully filled".** Use `waitForResult` or `buyMarketAndWait` and look at the real size of the position.
 - **Every call stays on the connection it started with**, also when you connect another account meanwhile.
 - A refused trade is a normal command with `state` `REJECTED` and an `errorCode`. It is not an exception.
+- **Netting accounts:** an order can change a position you already have. `buyMarketAndWait` tells you with `kind` and `filled`. Close only `filled` units.
+- Streams give a slow loop the newest state, not old events.
 - Reads are retried up to twice when the service is briefly unavailable. Streams subscribe again by themselves.
 - Errors are `ApiException`. Its `code` holds a stable reason such as `TERMINAL_INSTANCE_NOT_FOUND`.
 

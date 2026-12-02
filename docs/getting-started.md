@@ -22,8 +22,8 @@ try {
   console.log(await service.balance());        // '10000.00' or undefined
   console.log(await service.quote('EURUSD'));  // { bid: '1.10', ask: '1.11' }
 } finally {
-  for (const id of account.connectionIds) await account.disconnect(id); // ends the billing
-  account.close();                                                     // closes the network channel
+  const failed = await account.disconnectAll(); // ends the billing; returns the ids that may still be open
+  account.close();                              // closes the network channel
 }
 ```
 
